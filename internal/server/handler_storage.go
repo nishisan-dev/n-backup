@@ -138,6 +138,14 @@ func (h *Handler) CleanupExpiredSessions(ttl time.Duration, logger *slog.Logger)
 		case *PartialSession:
 			lastAct := time.Unix(0, s.LastActivity.Load())
 			if time.Since(lastAct) > ttl {
+				// Não expira sessões em fases pós-ingestão ativas (assembly/verify/upload
+				// não geram I/O de rede mas estão trabalhando ativamente).
+				if s.Phase != nil {
+					phase := s.Phase.Get()
+					if phase == PhaseAssembling || phase == PhaseVerifying || phase == PhaseUploading {
+						return true
+					}
+				}
 				logger.Info("cleaning expired session",
 					"session", key,
 					"agent", s.AgentName,
@@ -155,6 +163,13 @@ func (h *Handler) CleanupExpiredSessions(ttl time.Duration, logger *slog.Logger)
 		case *ParallelSession:
 			lastAct := time.Unix(0, s.LastActivity.Load())
 			if time.Since(lastAct) > ttl {
+				// Não expira sessões em fases pós-ingestão ativas.
+				if s.Phase != nil {
+					phase := s.Phase.Get()
+					if phase == PhaseAssembling || phase == PhaseVerifying || phase == PhaseUploading {
+						return true
+					}
+				}
 				logger.Info("cleaning expired parallel session",
 					"session", key,
 					"agent", s.AgentName,

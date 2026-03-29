@@ -181,15 +181,16 @@ func (h *Handler) logPostCommitResults(results []PostCommitResult, bctx BucketUp
 				errStr = r.Error.Error()
 			}
 			h.BucketUploads.Push(observability.BucketUploadEntry{
-				Agent:      bctx.Agent,
-				Storage:    bctx.Storage,
-				Backup:     bctx.Backup,
-				SessionID:  bctx.SessionID,
-				BucketName: r.BucketName,
-				Mode:       r.Mode,
-				Success:    r.Success,
-				Error:      errStr,
-				Duration:   r.Duration.Truncate(time.Millisecond).String(),
+				Agent:         bctx.Agent,
+				Storage:       bctx.Storage,
+				Backup:        bctx.Backup,
+				SessionID:     bctx.SessionID,
+				BucketName:    r.BucketName,
+				Mode:          r.Mode,
+				Success:       r.Success,
+				Error:         errStr,
+				Duration:      r.Duration.Truncate(time.Millisecond).String(),
+				BytesUploaded: r.BytesUploaded,
 			})
 		}
 	}

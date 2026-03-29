@@ -38,11 +38,12 @@ type bucketTarget struct {
 
 // PostCommitResult reporta o resultado das operações pós-commit.
 type PostCommitResult struct {
-	BucketName string
-	Mode       string
-	Success    bool
-	Error      error
-	Duration   time.Duration
+	BucketName    string
+	Mode          string
+	Success       bool
+	Error         error
+	Duration      time.Duration
+	BytesUploaded int64
 }
 
 // NewPostCommitOrchestrator cria um orchestrator a partir da lista de BucketConfigs.
@@ -110,6 +111,14 @@ func (o *PostCommitOrchestrator) Execute(ctx context.Context, finalPath string, 
 			start := time.Now()
 			var err error
 
+			// Captura tamanho do arquivo antes do upload para registrar bytes_uploaded.
+			var fileSize int64
+			if bt.cfg.Mode == config.BucketModeSync || bt.cfg.Mode == config.BucketModeOffload {
+				if fi, statErr := os.Stat(finalPath); statErr == nil {
+					fileSize = fi.Size()
+				}
+			}
+
 			switch bt.cfg.Mode {
 			case config.BucketModeSync:
 				err = o.executeSync(ctx, bt, finalPath, rotatedFiles, logger)
@@ -120,11 +129,12 @@ func (o *PostCommitOrchestrator) Execute(ctx context.Context, finalPath string, 
 			}
 
 			result := PostCommitResult{
-				BucketName: bt.cfg.Name,
-				Mode:       bt.cfg.Mode,
-				Success:    err == nil,
-				Error:      err,
-				Duration:   time.Since(start),
+				BucketName:    bt.cfg.Name,
+				Mode:          bt.cfg.Mode,
+				Success:       err == nil,
+				Error:         err,
+				Duration:      time.Since(start),
+				BytesUploaded: fileSize,
 			}
 
 			mu.Lock()
