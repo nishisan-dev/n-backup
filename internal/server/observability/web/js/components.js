@@ -1053,6 +1053,7 @@ const Components = {
     // ============ Bucket Uploads ============
 
     renderOverviewUploads(entries) {
+        const esc = s => this.escapeHtml(s);
         const card = document.getElementById('overview-uploads-card');
         const body = document.getElementById('overview-uploads-body');
         if (!entries || entries.length === 0) {
@@ -1070,7 +1071,7 @@ const Components = {
         html += `</div>`;
 
         html += `<div class="table-wrap"><table class="data-table"><thead><tr>
-            <th>Hora</th><th>Agent</th><th>Bucket</th><th>Modo</th><th>Status</th><th>Duração</th>
+            <th>Hora</th><th>Agent</th><th>Bucket</th><th>Modo</th><th>Status</th><th>Duração</th><th>Tamanho</th>
         </tr></thead><tbody>`;
 
         // Mostra mais recentes primeiro (reversed)
@@ -1086,6 +1087,7 @@ const Components = {
                 <td><span class="badge badge-mode">${esc(e.mode)}</span></td>
                 <td><span class="${statusClass}">${statusText}</span></td>
                 <td>${esc(e.duration || '—')}</td>
+                <td>${e.bytes_uploaded ? this.formatBytes(e.bytes_uploaded) : '—'}</td>
             </tr>`;
         }
         html += `</tbody></table></div>`;
@@ -1093,6 +1095,7 @@ const Components = {
     },
 
     renderUploadsView(entries) {
+        const esc = s => this.escapeHtml(s);
         const body = document.getElementById('uploads-body');
         const summaryEl = document.getElementById('uploads-summary');
         if (!entries || entries.length === 0) {
@@ -1132,6 +1135,7 @@ const Components = {
                 <td>${esc(e.bucket_name || '—')}</td>
                 <td><span class="badge badge-mode">${esc(e.mode)}</span></td>
                 <td><span class="${statusClass}">${statusText}</span></td>
+                <td>${e.bytes_uploaded ? this.formatBytes(e.bytes_uploaded) : '—'}</td>
                 <td>${esc(e.duration || '—')}</td>
                 <td>${errText}</td>
             </tr>`;
