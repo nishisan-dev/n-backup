@@ -43,7 +43,7 @@ var MagicControlAutoScaleStats = [4]byte{'C', 'A', 'S', 'S'}
 
 // MagicControlIngestionDone é o magic para frames ControlIngestionDone (Agent → Server).
 // Sinaliza explicitamente que o agent terminou de enviar todos os chunks com sucesso.
-// Formato: [Magic "CIDN" 4B] — sem payload.
+// Formato: [Magic "CIDN" 4B] [SessionIDLen 1B] [SessionID].
 var MagicControlIngestionDone = [4]byte{'C', 'I', 'D', 'N'}
 
 // MagicControlSlotPark é o magic para frames ControlSlotPark (Agent → Server).
@@ -69,14 +69,16 @@ type ControlPong struct {
 }
 
 // ControlRotate é enviado pelo server ao agent para solicitar rotação graceful de um stream.
-// Formato: [Magic "CROT" 4B] [StreamIndex uint8 1B]
+// Formato: [Magic "CROT" 4B] [SessionIDLen 1B] [SessionID] [StreamIndex uint8 1B]
 type ControlRotate struct {
+	SessionID   string
 	StreamIndex uint8 // Índice do stream a rotacionar
 }
 
 // ControlRotateACK é enviado pelo agent ao server confirmando que o stream foi drenado.
-// Formato: [Magic "CRAK" 4B] [StreamIndex uint8 1B]
+// Formato: [Magic "CRAK" 4B] [SessionIDLen 1B] [SessionID] [StreamIndex uint8 1B]
 type ControlRotateACK struct {
+	SessionID   string
 	StreamIndex uint8 // Índice do stream drenado
 }
 
@@ -107,9 +109,10 @@ const (
 )
 
 // ControlProgress é enviado pelo agent ao server para reportar progresso do backup.
-// Formato: [Magic "CPRG" 4B] [TotalObjects uint32 4B] [ObjectsSent uint32 4B] [Flags uint8 1B]
+// Formato: [Magic "CPRG" 4B] [SessionIDLen 1B] [SessionID] [TotalObjects uint32 4B] [ObjectsSent uint32 4B] [Flags uint8 1B]
 // Flags: bit 0 = WalkComplete (1 = prescan finalizado, total confiável)
 type ControlProgress struct {
+	SessionID    string
 	TotalObjects uint32
 	ObjectsSent  uint32
 	WalkComplete bool
@@ -138,8 +141,9 @@ const (
 //	[DrainMBs float32 4B] [ActiveStreams uint8 1B] [MaxStreams uint8 1B]
 //	[State uint8 1B] [ProbeActive uint8 1B]
 //
-// Payload: 16B. Frame total: 20B.
+// Payload: 16B após o SessionID.
 type ControlAutoScaleStats struct {
+	SessionID     string
 	Efficiency    float32 // ratio producer/drain
 	ProducerMBs   float32 // taxa de produção MB/s
 	DrainMBs      float32 // taxa de consumo MB/s
@@ -232,66 +236,105 @@ func ReadControlPong(r io.Reader) (*ControlPong, error) {
 	}, nil
 }
 
-// WriteControlRotate escreve o frame ControlRotate (Server → Agent).
-func WriteControlRotate(w io.Writer, streamIndex uint8) error {
-	buf := make([]byte, 5) // 4B magic + 1B stream index
-	copy(buf[0:4], MagicControlRotate[:])
-	buf[4] = streamIndex
+// writeSessionFrame escreve um frame de controle cujo payload é associado a uma sessão.
+func writeSessionFrame(w io.Writer, magic [4]byte, sessionID string, payload []byte) error {
+	if sessionID == "" {
+		return fmt.Errorf("sessionID is required")
+	}
+	if len(sessionID) > 255 {
+		return fmt.Errorf("sessionID too long: %d", len(sessionID))
+	}
+	buf := make([]byte, 5+len(sessionID)+len(payload))
+	copy(buf[:4], magic[:])
+	buf[4] = byte(len(sessionID))
+	copy(buf[5:], sessionID)
+	copy(buf[5+len(sessionID):], payload)
 	_, err := w.Write(buf)
 	return err
 }
 
-// ReadControlRotatePayload lê o payload de ControlRotate (1B) após o magic já ter sido lido.
-func ReadControlRotatePayload(r io.Reader) (uint8, error) {
-	buf := make([]byte, 1)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return 0, fmt.Errorf("reading control rotate payload: %w", err)
+// readSessionID lê o identificador que prefixa payloads de controle por sessão.
+func readSessionID(r io.Reader) (string, error) {
+	var length [1]byte
+	if _, err := io.ReadFull(r, length[:]); err != nil {
+		return "", fmt.Errorf("reading control session id length: %w", err)
 	}
-	return buf[0], nil
+	if length[0] == 0 {
+		return "", fmt.Errorf("control session id is empty")
+	}
+	buf := make([]byte, length[0])
+	if _, err := io.ReadFull(r, buf); err != nil {
+		return "", fmt.Errorf("reading control session id: %w", err)
+	}
+	return string(buf), nil
+}
+
+// WriteControlRotate escreve o frame ControlRotate (Server → Agent).
+func WriteControlRotate(w io.Writer, sessionID string, streamIndex uint8) error {
+	return writeSessionFrame(w, MagicControlRotate, sessionID, []byte{streamIndex})
+}
+
+// ReadControlRotatePayload lê o payload de ControlRotate após o magic já ter sido lido.
+func ReadControlRotatePayload(r io.Reader) (string, uint8, error) {
+	sessionID, err := readSessionID(r)
+	if err != nil {
+		return "", 0, err
+	}
+	var streamIndex [1]byte
+	if _, err := io.ReadFull(r, streamIndex[:]); err != nil {
+		return "", 0, fmt.Errorf("reading control rotate stream index: %w", err)
+	}
+	return sessionID, streamIndex[0], nil
 }
 
 // ReadControlRotate lê o frame ControlRotate completo (magic + payload).
-func ReadControlRotate(r io.Reader) (uint8, error) {
-	buf := make([]byte, 5)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return 0, fmt.Errorf("reading control rotate: %w", err)
+func ReadControlRotate(r io.Reader) (*ControlRotate, error) {
+	var magic [4]byte
+	if _, err := io.ReadFull(r, magic[:]); err != nil {
+		return nil, fmt.Errorf("reading control rotate magic: %w", err)
 	}
-	if buf[0] != MagicControlRotate[0] || buf[1] != MagicControlRotate[1] ||
-		buf[2] != MagicControlRotate[2] || buf[3] != MagicControlRotate[3] {
-		return 0, fmt.Errorf("%w: expected CROT, got %q", ErrInvalidMagic, string(buf[0:4]))
+	if magic != MagicControlRotate {
+		return nil, fmt.Errorf("%w: expected CROT, got %q", ErrInvalidMagic, string(magic[:]))
 	}
-	return buf[4], nil
+	sessionID, streamIndex, err := ReadControlRotatePayload(r)
+	if err != nil {
+		return nil, err
+	}
+	return &ControlRotate{SessionID: sessionID, StreamIndex: streamIndex}, nil
 }
 
 // WriteControlRotateACK escreve o frame ControlRotateACK (Agent → Server).
-func WriteControlRotateACK(w io.Writer, streamIndex uint8) error {
-	buf := make([]byte, 5) // 4B magic + 1B stream index
-	copy(buf[0:4], MagicControlRotateACK[:])
-	buf[4] = streamIndex
-	_, err := w.Write(buf)
-	return err
+func WriteControlRotateACK(w io.Writer, sessionID string, streamIndex uint8) error {
+	return writeSessionFrame(w, MagicControlRotateACK, sessionID, []byte{streamIndex})
 }
 
-// ReadControlRotateACKPayload lê o payload de ControlRotateACK (1B) após o magic já ter sido lido.
-func ReadControlRotateACKPayload(r io.Reader) (uint8, error) {
-	buf := make([]byte, 1)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return 0, fmt.Errorf("reading control rotate ack payload: %w", err)
+// ReadControlRotateACKPayload lê o payload de ControlRotateACK após o magic já ter sido lido.
+func ReadControlRotateACKPayload(r io.Reader) (string, uint8, error) {
+	sessionID, err := readSessionID(r)
+	if err != nil {
+		return "", 0, err
 	}
-	return buf[0], nil
+	var streamIndex [1]byte
+	if _, err := io.ReadFull(r, streamIndex[:]); err != nil {
+		return "", 0, fmt.Errorf("reading control rotate ack stream index: %w", err)
+	}
+	return sessionID, streamIndex[0], nil
 }
 
 // ReadControlRotateACK lê o frame ControlRotateACK completo (magic + payload).
-func ReadControlRotateACK(r io.Reader) (uint8, error) {
-	buf := make([]byte, 5)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return 0, fmt.Errorf("reading control rotate ack: %w", err)
+func ReadControlRotateACK(r io.Reader) (*ControlRotateACK, error) {
+	var magic [4]byte
+	if _, err := io.ReadFull(r, magic[:]); err != nil {
+		return nil, fmt.Errorf("reading control rotate ack magic: %w", err)
 	}
-	if buf[0] != MagicControlRotateACK[0] || buf[1] != MagicControlRotateACK[1] ||
-		buf[2] != MagicControlRotateACK[2] || buf[3] != MagicControlRotateACK[3] {
-		return 0, fmt.Errorf("%w: expected CRAK, got %q", ErrInvalidMagic, string(buf[0:4]))
+	if magic != MagicControlRotateACK {
+		return nil, fmt.Errorf("%w: expected CRAK, got %q", ErrInvalidMagic, string(magic[:]))
 	}
-	return buf[4], nil
+	sessionID, streamIndex, err := ReadControlRotateACKPayload(r)
+	if err != nil {
+		return nil, err
+	}
+	return &ControlRotateACK{SessionID: sessionID, StreamIndex: streamIndex}, nil
 }
 
 // WriteControlAdmit escreve o frame ControlAdmit (Server → Agent).
@@ -349,25 +392,28 @@ func ReadControlAbortPayload(r io.Reader) (uint32, error) {
 }
 
 // WriteControlProgress escreve o frame ControlProgress (Agent → Server).
-func WriteControlProgress(w io.Writer, totalObjects, objectsSent uint32, walkComplete bool) error {
-	buf := make([]byte, 13) // 4B magic + 4B total + 4B sent + 1B flags
-	copy(buf[0:4], MagicControlProgress[:])
-	binary.BigEndian.PutUint32(buf[4:8], totalObjects)
-	binary.BigEndian.PutUint32(buf[8:12], objectsSent)
+func WriteControlProgress(w io.Writer, sessionID string, totalObjects, objectsSent uint32, walkComplete bool) error {
+	payload := make([]byte, 9)
+	binary.BigEndian.PutUint32(payload[0:4], totalObjects)
+	binary.BigEndian.PutUint32(payload[4:8], objectsSent)
 	if walkComplete {
-		buf[12] = 1
+		payload[8] = 1
 	}
-	_, err := w.Write(buf)
-	return err
+	return writeSessionFrame(w, MagicControlProgress, sessionID, payload)
 }
 
-// ReadControlProgressPayload lê o payload de ControlProgress (9B) após o magic já ter sido lido.
+// ReadControlProgressPayload lê o payload de ControlProgress após o magic já ter sido lido.
 func ReadControlProgressPayload(r io.Reader) (*ControlProgress, error) {
+	sessionID, err := readSessionID(r)
+	if err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 9)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, fmt.Errorf("reading control progress payload: %w", err)
 	}
 	return &ControlProgress{
+		SessionID:    sessionID,
 		TotalObjects: binary.BigEndian.Uint32(buf[0:4]),
 		ObjectsSent:  binary.BigEndian.Uint32(buf[4:8]),
 		WalkComplete: buf[8]&1 != 0,
@@ -376,19 +422,14 @@ func ReadControlProgressPayload(r io.Reader) (*ControlProgress, error) {
 
 // ReadControlProgress lê o frame ControlProgress completo (magic + payload).
 func ReadControlProgress(r io.Reader) (*ControlProgress, error) {
-	buf := make([]byte, 13)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, fmt.Errorf("reading control progress: %w", err)
+	magic, err := ReadControlMagic(r)
+	if err != nil {
+		return nil, err
 	}
-	if buf[0] != MagicControlProgress[0] || buf[1] != MagicControlProgress[1] ||
-		buf[2] != MagicControlProgress[2] || buf[3] != MagicControlProgress[3] {
-		return nil, fmt.Errorf("%w: expected CPRG, got %q", ErrInvalidMagic, string(buf[0:4]))
+	if magic != MagicControlProgress {
+		return nil, fmt.Errorf("%w: expected CPRG, got %q", ErrInvalidMagic, string(magic[:]))
 	}
-	return &ControlProgress{
-		TotalObjects: binary.BigEndian.Uint32(buf[4:8]),
-		ObjectsSent:  binary.BigEndian.Uint32(buf[8:12]),
-		WalkComplete: buf[12]&1 != 0,
-	}, nil
+	return ReadControlProgressPayload(r)
 }
 
 // WriteControlStatsPayload escreve apenas o payload de stats (16B) sem magic.
@@ -448,28 +489,30 @@ func ReadControlStats(r io.Reader) (*ControlStats, error) {
 }
 
 // WriteControlAutoScaleStats escreve o frame ControlAutoScaleStats (Agent → Server).
-// Frame: [Magic 4B] [Efficiency 4B] [ProducerMBs 4B] [DrainMBs 4B] [Active 1B] [Max 1B] [State 1B] [Probe 1B] = 20B
-func WriteControlAutoScaleStats(w io.Writer, stats *ControlAutoScaleStats) error {
-	buf := make([]byte, 20) // 4B magic + 16B payload
-	copy(buf[0:4], MagicControlAutoScaleStats[:])
-	binary.BigEndian.PutUint32(buf[4:8], math.Float32bits(stats.Efficiency))
-	binary.BigEndian.PutUint32(buf[8:12], math.Float32bits(stats.ProducerMBs))
-	binary.BigEndian.PutUint32(buf[12:16], math.Float32bits(stats.DrainMBs))
-	buf[16] = stats.ActiveStreams
-	buf[17] = stats.MaxStreams
-	buf[18] = stats.State
-	buf[19] = stats.ProbeActive
-	_, err := w.Write(buf)
-	return err
+func WriteControlAutoScaleStats(w io.Writer, sessionID string, stats *ControlAutoScaleStats) error {
+	payload := make([]byte, 16)
+	binary.BigEndian.PutUint32(payload[0:4], math.Float32bits(stats.Efficiency))
+	binary.BigEndian.PutUint32(payload[4:8], math.Float32bits(stats.ProducerMBs))
+	binary.BigEndian.PutUint32(payload[8:12], math.Float32bits(stats.DrainMBs))
+	payload[12] = stats.ActiveStreams
+	payload[13] = stats.MaxStreams
+	payload[14] = stats.State
+	payload[15] = stats.ProbeActive
+	return writeSessionFrame(w, MagicControlAutoScaleStats, sessionID, payload)
 }
 
-// ReadControlAutoScaleStatsPayload lê o payload (16B) após o magic já ter sido lido.
+// ReadControlAutoScaleStatsPayload lê o payload após o magic já ter sido lido.
 func ReadControlAutoScaleStatsPayload(r io.Reader) (*ControlAutoScaleStats, error) {
+	sessionID, err := readSessionID(r)
+	if err != nil {
+		return nil, err
+	}
 	buf := make([]byte, 16)
 	if _, err := io.ReadFull(r, buf); err != nil {
 		return nil, fmt.Errorf("reading auto-scale stats payload: %w", err)
 	}
 	return &ControlAutoScaleStats{
+		SessionID:     sessionID,
 		Efficiency:    math.Float32frombits(binary.BigEndian.Uint32(buf[0:4])),
 		ProducerMBs:   math.Float32frombits(binary.BigEndian.Uint32(buf[4:8])),
 		DrainMBs:      math.Float32frombits(binary.BigEndian.Uint32(buf[8:12])),
@@ -482,23 +525,14 @@ func ReadControlAutoScaleStatsPayload(r io.Reader) (*ControlAutoScaleStats, erro
 
 // ReadControlAutoScaleStats lê o frame completo (magic + payload).
 func ReadControlAutoScaleStats(r io.Reader) (*ControlAutoScaleStats, error) {
-	buf := make([]byte, 20)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return nil, fmt.Errorf("reading auto-scale stats: %w", err)
+	magic, err := ReadControlMagic(r)
+	if err != nil {
+		return nil, err
 	}
-	if buf[0] != MagicControlAutoScaleStats[0] || buf[1] != MagicControlAutoScaleStats[1] ||
-		buf[2] != MagicControlAutoScaleStats[2] || buf[3] != MagicControlAutoScaleStats[3] {
-		return nil, fmt.Errorf("%w: expected CASS, got %q", ErrInvalidMagic, string(buf[0:4]))
+	if magic != MagicControlAutoScaleStats {
+		return nil, fmt.Errorf("%w: expected CASS, got %q", ErrInvalidMagic, string(magic[:]))
 	}
-	return &ControlAutoScaleStats{
-		Efficiency:    math.Float32frombits(binary.BigEndian.Uint32(buf[4:8])),
-		ProducerMBs:   math.Float32frombits(binary.BigEndian.Uint32(buf[8:12])),
-		DrainMBs:      math.Float32frombits(binary.BigEndian.Uint32(buf[12:16])),
-		ActiveStreams: buf[16],
-		MaxStreams:    buf[17],
-		State:         buf[18],
-		ProbeActive:   buf[19],
-	}, nil
+	return ReadControlAutoScaleStatsPayload(r)
 }
 
 // WriteControlIngestionDone escreve o frame ControlIngestionDone (Agent → Server).
@@ -530,6 +564,42 @@ func ReadControlIngestionDonePayload(r io.Reader) (sessionID string, err error) 
 		}
 	}
 	return string(sid), nil
+}
+
+// WriteControlSlotPark escreve o frame ControlSlotPark (Agent → Server).
+func WriteControlSlotPark(w io.Writer, sessionID string, slotID uint8) error {
+	return writeSessionFrame(w, MagicControlSlotPark, sessionID, []byte{slotID})
+}
+
+// ReadControlSlotParkPayload lê o payload de ControlSlotPark após o magic já ter sido lido.
+func ReadControlSlotParkPayload(r io.Reader) (string, uint8, error) {
+	sessionID, err := readSessionID(r)
+	if err != nil {
+		return "", 0, err
+	}
+	var slotID [1]byte
+	if _, err := io.ReadFull(r, slotID[:]); err != nil {
+		return "", 0, fmt.Errorf("reading control slot park id: %w", err)
+	}
+	return sessionID, slotID[0], nil
+}
+
+// WriteControlSlotResume escreve o frame ControlSlotResume (Agent → Server).
+func WriteControlSlotResume(w io.Writer, sessionID string, slotID uint8) error {
+	return writeSessionFrame(w, MagicControlSlotResume, sessionID, []byte{slotID})
+}
+
+// ReadControlSlotResumePayload lê o payload de ControlSlotResume após o magic já ter sido lido.
+func ReadControlSlotResumePayload(r io.Reader) (string, uint8, error) {
+	sessionID, err := readSessionID(r)
+	if err != nil {
+		return "", 0, err
+	}
+	var slotID [1]byte
+	if _, err := io.ReadFull(r, slotID[:]); err != nil {
+		return "", 0, fmt.Errorf("reading control slot resume id: %w", err)
+	}
+	return sessionID, slotID[0], nil
 }
 
 // MagicControlAssemblyProgress é o magic para frames ControlAssemblyProgress (Server → Agent).
@@ -575,4 +645,3 @@ func ReadControlAssemblyProgressPayload(r io.Reader) (*ControlAssemblyProgress, 
 		Phase:           buf[8],
 	}, nil
 }
-

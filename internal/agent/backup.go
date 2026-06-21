@@ -46,6 +46,9 @@ const MaxBackupDuration = 24 * time.Hour
 func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.BackupEntry, logger *slog.Logger, progress *ProgressReporter, job *BackupJob, controlCh *ControlChannel) error {
 	logger = logger.With("backup", entry.Name, "storage", entry.Storage)
 	logger.Info("starting backup session", "server", cfg.Server.Address)
+	if entry.Parallels > 0 && controlCh == nil {
+		return fmt.Errorf("parallel backup requires an active control channel")
+	}
 
 	// Configura TLS
 	tlsCfg, err := pki.NewClientTLSConfig(cfg.TLS.CACert, cfg.TLS.ClientCert, cfg.TLS.ClientKey)
@@ -265,8 +268,8 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 			return attemptCtx.Err()
 
 		case err := <-senderErr:
-			conn.Close()
 			if err != nil {
+				conn.Close()
 				logger.Warn("sender failed, will attempt resume", "error", err)
 				continue // tenta resume
 			}
@@ -307,6 +310,15 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 		if err := protocol.WriteTrailer(conn, producerResult.Checksum, producerResult.Size); err != nil {
 			conn.Close()
 			return fmt.Errorf("writing trailer: %w", err)
+		}
+		closeWriter, ok := conn.(interface{ CloseWrite() error })
+		if !ok {
+			conn.Close()
+			return fmt.Errorf("single-stream connection does not support CloseWrite")
+		}
+		if err := closeWriter.CloseWrite(); err != nil {
+			conn.Close()
+			return fmt.Errorf("half-closing single-stream upload: %w", err)
 		}
 
 		// Lê Final ACK diretamente da conn (o ACK reader lerá erro e terminará)
@@ -499,6 +511,7 @@ func runParallelBackup(ctx context.Context, cfg *config.AgentConfig, entry confi
 	scaler := NewAutoScaler(AutoScalerConfig{
 		Dispatcher:     dispatcher,
 		ControlChannel: controlCh,
+		SessionID:      sessionID,
 		Logger:         logger,
 		Mode:           entry.AutoScaler.Mode,
 		Enabled:        &scalerEnabled,
@@ -524,34 +537,31 @@ func runParallelBackup(ctx context.Context, cfg *config.AgentConfig, entry confi
 	// onObject callback: incrementa sentObj a cada objeto processado pelo Stream()
 	var onObject func()
 
-	if controlCh != nil {
-		onObject = func() {
-			sentObj.Add(1)
+	onObject = func() { sentObj.Add(1) }
+
+	// PreScan em goroutine para calcular total de objetos sem bloquear o backup.
+	go func() {
+		preScanSources := make([]string, len(entry.Sources))
+		for i, s := range entry.Sources {
+			preScanSources[i] = s.Path
 		}
+		preScanScanner := NewScanner(preScanSources, entry.Exclude)
+		stats, err := preScanScanner.PreScan(ctx)
+		if err != nil {
+			logger.Warn("pre-scan for progress failed", "error", err)
+			return
+		}
+		totalObj.Store(uint32(stats.TotalObjects))
+		walkDone.Store(1)
+		logger.Info("pre-scan for progress complete", "total_objects", stats.TotalObjects)
+	}()
 
-		// PreScan em goroutine para calcular total de objetos sem bloquear o backup
-		go func() {
-			preScanSources := make([]string, len(entry.Sources))
-			for i, s := range entry.Sources {
-				preScanSources[i] = s.Path
-			}
-			preScanScanner := NewScanner(preScanSources, entry.Exclude)
-			stats, err := preScanScanner.PreScan(ctx)
-			if err != nil {
-				logger.Warn("pre-scan for progress failed", "error", err)
-				return
-			}
-			totalObj.Store(uint32(stats.TotalObjects))
-			walkDone.Store(1)
-			logger.Info("pre-scan for progress complete", "total_objects", stats.TotalObjects)
-		}()
-
-		controlCh.SetProgressProvider(func() (uint32, uint32, bool) {
+	if err := controlCh.RegisterSession(sessionID, ControlSessionHandlers{
+		OnRotate: dispatcher.BeginDrain,
+		ProgressProvider: func() (uint32, uint32, bool) {
 			return totalObj.Load(), sentObj.Load(), walkDone.Load() != 0
-		})
-		defer controlCh.SetProgressProvider(nil)
-
-		controlCh.SetAutoScaleStatsProvider(func() *protocol.ControlAutoScaleStats {
+		},
+		AutoScaleStatsProvider: func() *protocol.ControlAutoScaleStats {
 			snap := scaler.Snapshot()
 			probeActive := uint8(0)
 			if snap.ProbeActive {
@@ -566,10 +576,11 @@ func runParallelBackup(ctx context.Context, cfg *config.AgentConfig, entry confi
 				State:         snap.State,
 				ProbeActive:   probeActive,
 			}
-		})
-		defer controlCh.SetAutoScaleStatsProvider(nil)
-
+		},
+	}); err != nil {
+		return fmt.Errorf("registering parallel control session: %w", err)
 	}
+	defer controlCh.UnregisterSession(sessionID)
 
 	go func() {
 		defer close(producerDone)

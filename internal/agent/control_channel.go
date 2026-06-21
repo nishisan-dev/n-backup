@@ -5,6 +5,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
@@ -36,6 +37,17 @@ const ewmaAlpha = 0.25
 // Version é a versão do agent, preenchida via ldflags no build (-X ...Version=x.y.z).
 var Version = "dev"
 
+// ControlSessionHandlers conecta frames de controle a uma sessão paralela
+// específica. Um único agent pode executar vários backups paralelos ao mesmo
+// tempo; callbacks globais seriam ambíguos.
+type ControlSessionHandlers struct {
+	// OnRotate conclui a drenagem do stream e devolve uma função que libera a
+	// barreira de escrita depois que o RotateACK for transmitido.
+	OnRotate               func(streamIndex uint8) (release func(), err error)
+	ProgressProvider       func() (totalObjects, objectsSent uint32, walkComplete bool)
+	AutoScaleStatsProvider func() *protocol.ControlAutoScaleStats
+}
+
 // ControlChannel gerencia uma conexão TLS persistente com o server para
 // keep-alive (PING/PONG), medição contínua de RTT, pre-flight check,
 // e recepção de comandos do server (ControlRotate para flow rotation graceful).
@@ -61,19 +73,13 @@ type ControlChannel struct {
 	serverLoad atomic.Value // float32
 	diskFree   atomic.Value // uint32
 
-	// Callback chamado quando o server envia ControlRotate.
-	// A função deve drenar o stream e retornar.
-	onRotate func(streamIndex uint8)
-
-	// Callback que retorna dados de progresso do backup em andamento.
-	// Chamado a cada ping tick para enviar ControlProgress ao server.
-	progressProvider func() (totalObjects, objectsSent uint32, walkComplete bool)
-
 	// Callback que retorna stats do sistema.
 	statsProvider func() *protocol.ControlStats
+	callbacksMu   sync.RWMutex // protege statsProvider
 
-	// Callback que retorna stats do auto-scaler.
-	autoScaleStatsProvider func() *protocol.ControlAutoScaleStats
+	// sessions guarda callbacks e providers por SessionID. Os handlers são
+	// imutáveis enquanto registrados, evitando races no ping loop.
+	sessions sync.Map // sessionID (string) → ControlSessionHandlers
 
 	// Lifecycle
 	stopCh chan struct{}
@@ -94,33 +100,33 @@ func NewControlChannel(cfg *config.AgentConfig, logger *slog.Logger) *ControlCha
 	return cc
 }
 
-// SetOnRotate define o callback chamado quando o server envia ControlRotate.
-// Deve ser chamado antes de Start().
-func (cc *ControlChannel) SetOnRotate(fn func(streamIndex uint8)) {
-	cc.onRotate = fn
-}
-
-// SetProgressProvider define o callback que fornece dados de progresso do backup.
-// Chamado a cada ping tick; quando retorna totalObjects > 0, envia ControlProgress ao server.
-func (cc *ControlChannel) SetProgressProvider(fn func() (totalObjects, objectsSent uint32, walkComplete bool)) {
-	cc.progressProvider = fn
-}
-
-// SetStatsProvider define o callback que fornece estatísticas do sistema.
+// SetStatsProvider define o callback que retorna estatísticas do sistema.
 // Chamado a cada ping tick; envia ControlStats ao server.
 func (cc *ControlChannel) SetStatsProvider(fn func() *protocol.ControlStats) {
+	cc.callbacksMu.Lock()
+	defer cc.callbacksMu.Unlock()
 	cc.statsProvider = fn
 }
 
-// SetAutoScaleStatsProvider define o callback que fornece estatísticas do auto-scaler.
-// Chamado a cada ping tick; envia ControlAutoScaleStats ao server.
-func (cc *ControlChannel) SetAutoScaleStatsProvider(fn func() *protocol.ControlAutoScaleStats) {
-	cc.autoScaleStatsProvider = fn
+// RegisterSession associa callbacks de controle a uma sessão paralela ativa.
+func (cc *ControlChannel) RegisterSession(sessionID string, handlers ControlSessionHandlers) error {
+	if sessionID == "" {
+		return fmt.Errorf("control session id is required")
+	}
+	if _, loaded := cc.sessions.LoadOrStore(sessionID, handlers); loaded {
+		return fmt.Errorf("control session %s is already registered", sessionID)
+	}
+	return nil
+}
+
+// UnregisterSession remove callbacks depois que a sessão termina.
+func (cc *ControlChannel) UnregisterSession(sessionID string) {
+	cc.sessions.Delete(sessionID)
 }
 
 // SendProgress envia um frame ControlProgress ao server imediatamente.
 // Thread-safe via writeMu.
-func (cc *ControlChannel) SendProgress(totalObjects, objectsSent uint32, walkComplete bool) error {
+func (cc *ControlChannel) SendProgress(sessionID string, totalObjects, objectsSent uint32, walkComplete bool) error {
 	cc.connMu.Lock()
 	conn := cc.conn
 	cc.connMu.Unlock()
@@ -130,7 +136,7 @@ func (cc *ControlChannel) SendProgress(totalObjects, objectsSent uint32, walkCom
 	}
 
 	cc.writeMu.Lock()
-	err := protocol.WriteControlProgress(conn, totalObjects, objectsSent, walkComplete)
+	err := protocol.WriteControlProgress(conn, sessionID, totalObjects, objectsSent, walkComplete)
 	cc.writeMu.Unlock()
 
 	if err != nil {
@@ -162,7 +168,7 @@ func (cc *ControlChannel) SendStats(stats *protocol.ControlStats) error {
 
 // SendRotateACK envia ControlRotateACK ao server pelo canal de controle.
 // Thread-safe via writeMu.
-func (cc *ControlChannel) SendRotateACK(streamIndex uint8) error {
+func (cc *ControlChannel) SendRotateACK(sessionID string, streamIndex uint8) error {
 	cc.connMu.Lock()
 	conn := cc.conn
 	cc.connMu.Unlock()
@@ -172,7 +178,7 @@ func (cc *ControlChannel) SendRotateACK(streamIndex uint8) error {
 	}
 
 	cc.writeMu.Lock()
-	err := protocol.WriteControlRotateACK(conn, streamIndex)
+	err := protocol.WriteControlRotateACK(conn, sessionID, streamIndex)
 	cc.writeMu.Unlock()
 
 	if err != nil {
@@ -206,7 +212,7 @@ func (cc *ControlChannel) SendIngestionDone(sessionID string) error {
 
 // SendSlotPark envia ControlSlotPark ao server para indicar que um slot foi desativado.
 // Thread-safe via writeMu.
-func (cc *ControlChannel) SendSlotPark(slotID uint8) error {
+func (cc *ControlChannel) SendSlotPark(sessionID string, slotID uint8) error {
 	cc.connMu.Lock()
 	conn := cc.conn
 	cc.connMu.Unlock()
@@ -216,7 +222,7 @@ func (cc *ControlChannel) SendSlotPark(slotID uint8) error {
 	}
 
 	cc.writeMu.Lock()
-	err := protocol.WriteControlSlotPark(conn, slotID)
+	err := protocol.WriteControlSlotPark(conn, sessionID, slotID)
 	cc.writeMu.Unlock()
 
 	if err != nil {
@@ -227,7 +233,7 @@ func (cc *ControlChannel) SendSlotPark(slotID uint8) error {
 
 // SendSlotResume envia ControlSlotResume ao server para indicar que um slot foi reativado.
 // Thread-safe via writeMu.
-func (cc *ControlChannel) SendSlotResume(slotID uint8) error {
+func (cc *ControlChannel) SendSlotResume(sessionID string, slotID uint8) error {
 	cc.connMu.Lock()
 	conn := cc.conn
 	cc.connMu.Unlock()
@@ -237,7 +243,7 @@ func (cc *ControlChannel) SendSlotResume(slotID uint8) error {
 	}
 
 	cc.writeMu.Lock()
-	err := protocol.WriteControlSlotResume(conn, slotID)
+	err := protocol.WriteControlSlotResume(conn, sessionID, slotID)
 	cc.writeMu.Unlock()
 
 	if err != nil {
@@ -281,6 +287,24 @@ func (cc *ControlChannel) Stop() {
 // IsConnected retorna true se o canal está no estado CONNECTED.
 func (cc *ControlChannel) IsConnected() bool {
 	return cc.state.Load().(string) == StateConnected
+}
+
+// WaitConnected aguarda a primeira conexão estabelecida, respeitando o contexto.
+func (cc *ControlChannel) WaitConnected(ctx context.Context) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if cc.IsConnected() {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-cc.stopCh:
+			return fmt.Errorf("control channel stopped before connecting")
+		case <-ticker.C:
+		}
+	}
 }
 
 // RTT retorna o RTT médio calculado via EWMA. Retorna 0 se nunca medido.
@@ -404,8 +428,11 @@ func (cc *ControlChannel) connect() error {
 
 	// Envia stats iniciais (16B: CPU, Mem, Disk, Load)
 	var cpu, mem, disk, load float32
-	if cc.statsProvider != nil {
-		if st := cc.statsProvider(); st != nil {
+	cc.callbacksMu.RLock()
+	statsProvider := cc.statsProvider
+	cc.callbacksMu.RUnlock()
+	if statsProvider != nil {
+		if st := statsProvider(); st != nil {
 			cpu = st.CPUPercent
 			mem = st.MemoryPercent
 			disk = st.DiskUsagePercent
@@ -509,36 +536,48 @@ func (cc *ControlChannel) pingLoop() {
 
 			case protocol.MagicControlRotate:
 				// Server solicitou rotação graceful de um stream
-				streamIdx, err := protocol.ReadControlRotatePayload(conn)
+				sessionID, streamIdx, err := protocol.ReadControlRotatePayload(conn)
 				if err != nil {
 					cc.logger.Warn("control channel: reading rotate payload", "error", err)
 					return
 				}
 
 				cc.logger.Info("control channel: received ControlRotate",
-					"stream", streamIdx)
+					"session", sessionID, "stream", streamIdx)
 
-				// Executa em goroutine para não bloquear o reader.
-				// O ACK DEVE ser enviado sempre — onRotate é opcional.
-				go func(idx uint8) {
+				// Executa em goroutine para não bloquear o reader. O ACK só é
+				// enviado depois que a sessão confirmou a drenagem do frame atual.
+				go func(sid string, idx uint8) {
 					defer func() {
 						if r := recover(); r != nil {
 							cc.logger.Error("control channel: onRotate panic recovered",
-								"stream", idx, "panic", r)
+								"session", sid, "stream", idx, "panic", r)
 						}
-						// Envia ACK sempre, mesmo se onRotate panicar.
-						cc.SendRotateACK(idx)
-						cc.logger.Info("control channel: sent ControlRotateACK",
-							"stream", idx)
 					}()
 
-					if cc.onRotate != nil {
-						cc.onRotate(idx)
-					} else {
-						cc.logger.Warn("control channel: onRotate handler missing, sending ACK without drain",
-							"stream", idx)
+					raw, ok := cc.sessions.Load(sid)
+					if !ok {
+						cc.logger.Warn("control channel: rotate for unknown session", "session", sid, "stream", idx)
+						return
 					}
-				}(streamIdx)
+					handlers := raw.(ControlSessionHandlers)
+					if handlers.OnRotate == nil {
+						cc.logger.Warn("control channel: rotate handler missing", "session", sid, "stream", idx)
+						return
+					}
+					release, err := handlers.OnRotate(idx)
+					if err != nil {
+						cc.logger.Warn("control channel: stream drain failed", "session", sid, "stream", idx, "error", err)
+						return
+					}
+					if release != nil {
+						defer release()
+					}
+					if err := cc.SendRotateACK(sid, idx); err != nil {
+						return
+					}
+					cc.logger.Info("control channel: sent ControlRotateACK", "session", sid, "stream", idx)
+				}(sessionID, streamIdx)
 
 			case protocol.MagicControlAssemblyProgress:
 				// Server enviou progresso da montagem do arquivo final
@@ -583,28 +622,36 @@ func (cc *ControlChannel) pingLoop() {
 			// Reader terminou (erro ou timeout) — sai do loop
 			return
 		case <-ticker.C:
-			// Envia ping com mutex de write
+			// Envia ping e snapshots por sessão com mutex de write.
 			now := time.Now().UnixNano()
 			cc.writeMu.Lock()
 			err := protocol.WriteControlPing(conn, now)
-			// Coalescendo envio de progress com o mesmo tick de ping
-			if err == nil && cc.progressProvider != nil {
-				total, sent, walk := cc.progressProvider()
-				if total > 0 {
-					err = protocol.WriteControlProgress(conn, total, sent, walk)
-				}
-			}
-			if err == nil && cc.statsProvider != nil {
-				stats := cc.statsProvider()
+			cc.callbacksMu.RLock()
+			statsProvider := cc.statsProvider
+			cc.callbacksMu.RUnlock()
+			if err == nil && statsProvider != nil {
+				stats := statsProvider()
 				if stats != nil {
 					err = protocol.WriteControlStats(conn, stats.CPUPercent, stats.MemoryPercent, stats.DiskUsagePercent, stats.LoadAverage)
 				}
 			}
-			if err == nil && cc.autoScaleStatsProvider != nil {
-				asStats := cc.autoScaleStatsProvider()
-				if asStats != nil {
-					err = protocol.WriteControlAutoScaleStats(conn, asStats)
-				}
+			if err == nil {
+				cc.sessions.Range(func(key, value any) bool {
+					sessionID := key.(string)
+					handlers := value.(ControlSessionHandlers)
+					if handlers.ProgressProvider != nil {
+						total, sent, walk := handlers.ProgressProvider()
+						if total > 0 {
+							err = protocol.WriteControlProgress(conn, sessionID, total, sent, walk)
+						}
+					}
+					if err == nil && handlers.AutoScaleStatsProvider != nil {
+						if asStats := handlers.AutoScaleStatsProvider(); asStats != nil {
+							err = protocol.WriteControlAutoScaleStats(conn, sessionID, asStats)
+						}
+					}
+					return err == nil
+				})
 			}
 			cc.writeMu.Unlock()
 

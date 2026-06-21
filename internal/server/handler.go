@@ -239,3 +239,19 @@ func (h *Handler) extractAgentName(conn net.Conn, logger *slog.Logger) string {
 	host, _, _ := net.SplitHostPort(conn.RemoteAddr().String())
 	return host
 }
+
+// sessionPeerMatchesAgent garante que conexões de resume e parallel join têm a
+// mesma identidade mTLS que abriu a sessão. O SessionID não substitui a
+// autorização do certificado.
+func (h *Handler) sessionPeerMatchesAgent(conn net.Conn, expectedAgent string, logger *slog.Logger) bool {
+	certName := h.extractAgentName(conn, logger)
+	if certName == "" {
+		// Conexões não-TLS só existem em testes via net.Pipe.
+		return true
+	}
+	if certName != expectedAgent {
+		logger.Warn("session agent identity mismatch", "expected_agent", expectedAgent, "cert_cn", certName)
+		return false
+	}
+	return true
+}

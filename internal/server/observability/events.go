@@ -30,8 +30,8 @@ func NewEventRing(capacity int) *EventRing {
 	}
 }
 
-// Push adiciona um evento ao buffer, num esquema circular.
-func (r *EventRing) Push(e EventEntry) {
+// Push adiciona um evento ao buffer e retorna exatamente o valor inserido.
+func (r *EventRing) Push(e EventEntry) EventEntry {
 	if e.Timestamp == "" {
 		e.Timestamp = time.Now().Format(time.RFC3339)
 	}
@@ -42,6 +42,7 @@ func (r *EventRing) Push(e EventEntry) {
 		r.len++
 	}
 	r.mu.Unlock()
+	return e
 }
 
 // Recent retorna os últimos N eventos em ordem cronológica (mais antigo primeiro).
@@ -78,7 +79,7 @@ func (r *EventRing) Len() int {
 
 // PushEvent é um helper para criar e inserir um evento com campos comuns.
 func (r *EventRing) PushEvent(level, eventType, agent, message string, stream int) {
-	r.Push(EventEntry{
+	_ = r.Push(EventEntry{
 		Level:   level,
 		Type:    eventType,
 		Agent:   agent,

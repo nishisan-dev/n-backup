@@ -33,6 +33,7 @@ type AutoScaleSnapshot struct {
 type AutoScaler struct {
 	dispatcher     *Dispatcher
 	controlChannel *ControlChannel // para SendSlotPark/Resume
+	sessionID      string
 	interval       time.Duration
 	logger         *slog.Logger
 	mode           string // "efficiency" | "adaptive"
@@ -82,8 +83,9 @@ const (
 type AutoScalerConfig struct {
 	Dispatcher     *Dispatcher
 	ControlChannel *ControlChannel // para enviar ControlSlotPark/Resume ao server
-	Interval       time.Duration   // default 15s
-	Hysteresis     int             // janelas para ação (default 3)
+	SessionID      string
+	Interval       time.Duration // default 15s
+	Hysteresis     int           // janelas para ação (default 3)
 	Logger         *slog.Logger
 	Mode           string // "efficiency" | "adaptive"
 	Enabled        *bool
@@ -108,6 +110,7 @@ func NewAutoScaler(cfg AutoScalerConfig) *AutoScaler {
 	return &AutoScaler{
 		dispatcher:     cfg.Dispatcher,
 		controlChannel: cfg.ControlChannel,
+		sessionID:      cfg.SessionID,
 		interval:       cfg.Interval,
 		hysteresis:     cfg.Hysteresis,
 		logger:         cfg.Logger,
@@ -394,7 +397,7 @@ func (as *AutoScaler) scaleUp(reason string) {
 
 	// Notifica server que o slot foi reativado
 	if as.controlChannel != nil && as.controlChannel.IsConnected() {
-		as.controlChannel.SendSlotResume(uint8(nextIdx))
+		as.controlChannel.SendSlotResume(as.sessionID, uint8(nextIdx))
 	}
 
 	as.logger.Info("auto-scaler: scale-up",
@@ -424,7 +427,7 @@ func (as *AutoScaler) scaleDown(reason string) {
 
 	// Notifica server que o slot foi desativado
 	if as.controlChannel != nil && as.controlChannel.IsConnected() {
-		as.controlChannel.SendSlotPark(uint8(lastIdx))
+		as.controlChannel.SendSlotPark(as.sessionID, uint8(lastIdx))
 	}
 
 	as.logger.Info("auto-scaler: scale-down",

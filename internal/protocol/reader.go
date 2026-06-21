@@ -331,7 +331,6 @@ func ReadParallelInitAfterMaxStreams(r io.Reader, maxStreams uint8) (*ParallelIn
 
 // ReadParallelJoin lê o frame ParallelJoin (Client → Server).
 // O magic "PJIN" já foi lido pelo dispatcher; lê version + sessionID + streamIndex + flags.
-// Flags é opcional para retrocompatibilidade: se EOF após streamIndex, assume 0x00.
 func ReadParallelJoin(r io.Reader) (*ParallelJoin, error) {
 	// Lê version
 	var version [1]byte
@@ -355,18 +354,18 @@ func ReadParallelJoin(r io.Reader) (*ParallelJoin, error) {
 		return nil, fmt.Errorf("reading parallel join stream index: %w", err)
 	}
 
-	// Lê flags (opcional — agents antigos podem não enviar este byte)
-	var flags byte
+	// Flags é obrigatório no protocolo atual. Sem um byte de tamanho ou versão
+	// distinta, tratá-lo como opcional faria o servidor bloquear esperando um
+	// dado que um client legado nunca enviará.
 	var flagsBuf [1]byte
-	if _, err := io.ReadFull(br, flagsBuf[:]); err == nil {
-		flags = flagsBuf[0]
+	if _, err := io.ReadFull(br, flagsBuf[:]); err != nil {
+		return nil, fmt.Errorf("reading parallel join flags: %w", err)
 	}
-	// Se EOF ou erro, flags permanece 0x00 (JoinReasonNone)
 
 	return &ParallelJoin{
 		SessionID:   sessionID,
 		StreamIndex: streamIndex[0],
-		Flags:       flags,
+		Flags:       flagsBuf[0],
 	}, nil
 }
 
@@ -446,22 +445,4 @@ func ReadChunkHeader(r io.Reader) (*ChunkHeader, error) {
 		SlotID:    slotID[0],
 		CRC32:     crc32val,
 	}, nil
-}
-
-// ReadControlSlotParkPayload lê o payload de ControlSlotPark (1B) após o magic já ter sido lido.
-func ReadControlSlotParkPayload(r io.Reader) (uint8, error) {
-	buf := make([]byte, 1)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return 0, fmt.Errorf("reading control slot park payload: %w", err)
-	}
-	return buf[0], nil
-}
-
-// ReadControlSlotResumePayload lê o payload de ControlSlotResume (1B) após o magic já ter sido lido.
-func ReadControlSlotResumePayload(r io.Reader) (uint8, error) {
-	buf := make([]byte, 1)
-	if _, err := io.ReadFull(r, buf); err != nil {
-		return 0, fmt.Errorf("reading control slot resume payload: %w", err)
-	}
-	return buf[0], nil
 }

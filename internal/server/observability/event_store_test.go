@@ -5,8 +5,10 @@
 package observability
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -41,6 +43,49 @@ func TestEventStore_PushAndRecent(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Error("expected non-empty file")
+	}
+}
+
+func TestEventStore_ConcurrentPushPersistsEachInput(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+	store, err := NewEventStore(path, 512, 10_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const writers = 16
+	const perWriter = 25
+	var wg sync.WaitGroup
+	for writer := 0; writer < writers; writer++ {
+		wg.Add(1)
+		go func(writer int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				store.PushEvent("info", "concurrent", "agent", fmt.Sprintf("writer-%d-event-%d", writer, i), 0)
+			}
+		}(writer)
+	}
+	wg.Wait()
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	restarted, err := NewEventStore(path, 512, 10_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	events := restarted.Recent(0)
+	if len(events) != writers*perWriter {
+		t.Fatalf("expected %d persisted events, got %d", writers*perWriter, len(events))
+	}
+	seen := make(map[string]struct{}, len(events))
+	for _, event := range events {
+		seen[event.Message] = struct{}{}
+	}
+	if len(seen) != writers*perWriter {
+		t.Fatalf("expected every concurrent event exactly once, got %d unique messages", len(seen))
 	}
 }
 

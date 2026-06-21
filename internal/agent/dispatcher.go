@@ -1125,27 +1125,29 @@ func (d *Dispatcher) LastActiveStream() int {
 	return -1
 }
 
-// DrainStream prepara um stream para flow rotation graceful.
-// Chamado pelo control channel quando o server envia ControlRotate(idx).
-// O fluxo é: server envia ControlRotate → agent DrainStream → agent envia ACK →
-// server fecha data conn → sender detecta e reconecta automaticamente.
-// Atualmente apenas loga a intenção — o sender com retry+resume cuida da reconexão.
-func (d *Dispatcher) DrainStream(streamIdx uint8) {
+// BeginDrain prepara um stream para flow rotation graceful.
+// A função espera a escrita em andamento terminar e mantém o writeMu travado
+// até o chamador enviar ControlRotateACK. Assim nenhum novo frame começa entre
+// a confirmação de drenagem e o fechamento da conexão pelo server.
+func (d *Dispatcher) BeginDrain(streamIdx uint8) (func(), error) {
 	if int(streamIdx) >= d.maxStreams {
-		return
+		return nil, fmt.Errorf("stream %d is outside dispatcher range", streamIdx)
 	}
 
 	stream := d.streams[streamIdx]
 	if !stream.active.Load() {
 		d.logger.Info("drain requested for inactive stream, ignoring",
 			"stream", streamIdx)
-		return
+		return func() {}, nil
 	}
 
-	d.logger.Info("stream drain requested for graceful rotation",
+	stream.writeMu.Lock()
+
+	d.logger.Info("stream drained for graceful rotation",
 		"stream", streamIdx,
 		"sendOffset", atomic.LoadInt64(&stream.drainBytes),
 	)
+	return stream.writeMu.Unlock, nil
 }
 
 // notifyStreamChange invoca o callback de mudança de streams, se configurado.

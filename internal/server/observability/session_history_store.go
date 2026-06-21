@@ -83,12 +83,7 @@ func loadSessionHistoryJSONL(path string) ([]SessionHistoryEntry, int, error) {
 
 // Push persiste e guarda em memória uma sessão finalizada.
 func (s *SessionHistoryStore) Push(e SessionHistoryEntry) {
-	s.ring.Push(e)
-	recent := s.ring.Recent(1)
-	if len(recent) == 0 {
-		return
-	}
-	filled := recent[0]
+	filled := s.ring.Push(e)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

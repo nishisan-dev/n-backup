@@ -446,27 +446,17 @@ func TestParallelJoin_RoundTrip_WithRotationFlag(t *testing.T) {
 	}
 }
 
-func TestParallelJoin_BackwardCompat_NoFlags(t *testing.T) {
-	// Simula um agent antigo que não envia o byte de Flags
+func TestParallelJoin_RejectsMissingFlags(t *testing.T) {
+	// Sem framing de tamanho, aceitar flags ausente bloqueia o servidor contra
+	// clients legados que aguardam o ACK antes de escrever mais dados.
 	var buf bytes.Buffer
 	buf.Write([]byte{ProtocolVersion})     // version
 	buf.Write([]byte("old-session-123\n")) // sessionID
 	buf.Write([]byte{3})                   // streamIndex
-	// Sem byte de Flags — ReadParallelJoin deve retornar Flags=0x00
+	// Sem byte de Flags.
 
-	pj, err := ReadParallelJoin(&buf)
-	if err != nil {
-		t.Fatalf("ReadParallelJoin backward compat: %v", err)
-	}
-
-	if pj.SessionID != "old-session-123" {
-		t.Errorf("expected sessionID 'old-session-123', got %q", pj.SessionID)
-	}
-	if pj.StreamIndex != 3 {
-		t.Errorf("expected streamIndex 3, got %d", pj.StreamIndex)
-	}
-	if pj.Flags != JoinReasonNone {
-		t.Errorf("expected default flags 0x00 (JoinReasonNone), got %d", pj.Flags)
+	if _, err := ReadParallelJoin(&buf); err == nil {
+		t.Fatal("expected missing flags to be rejected")
 	}
 }
 
@@ -599,15 +589,15 @@ func TestChunkHeader_FrameSize(t *testing.T) {
 
 func TestControlSlotPark_RoundTrip(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-park"
 	slotID := uint8(5)
 
-	if err := WriteControlSlotPark(&buf, slotID); err != nil {
+	if err := WriteControlSlotPark(&buf, sessionID, slotID); err != nil {
 		t.Fatalf("WriteControlSlotPark: %v", err)
 	}
 
-	// Frame: [Magic 4B] [SlotID 1B] = 5B
-	if buf.Len() != 5 {
-		t.Errorf("expected frame size 5, got %d", buf.Len())
+	if buf.Len() != 6+len(sessionID) {
+		t.Errorf("unexpected frame size %d", buf.Len())
 	}
 
 	// Lê magic manualmente (como o dispatcher faria)
@@ -617,26 +607,26 @@ func TestControlSlotPark_RoundTrip(t *testing.T) {
 		t.Fatalf("expected magic CSLP, got %q", magic)
 	}
 
-	got, err := ReadControlSlotParkPayload(&buf)
+	gotSessionID, got, err := ReadControlSlotParkPayload(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlSlotParkPayload: %v", err)
 	}
-	if got != slotID {
+	if gotSessionID != sessionID || got != slotID {
 		t.Errorf("expected slotID %d, got %d", slotID, got)
 	}
 }
 
 func TestControlSlotResume_RoundTrip(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-resume"
 	slotID := uint8(7)
 
-	if err := WriteControlSlotResume(&buf, slotID); err != nil {
+	if err := WriteControlSlotResume(&buf, sessionID, slotID); err != nil {
 		t.Fatalf("WriteControlSlotResume: %v", err)
 	}
 
-	// Frame: [Magic 4B] [SlotID 1B] = 5B
-	if buf.Len() != 5 {
-		t.Errorf("expected frame size 5, got %d", buf.Len())
+	if buf.Len() != 6+len(sessionID) {
+		t.Errorf("unexpected frame size %d", buf.Len())
 	}
 
 	// Lê magic manualmente
@@ -646,11 +636,11 @@ func TestControlSlotResume_RoundTrip(t *testing.T) {
 		t.Fatalf("expected magic CSLR, got %q", magic)
 	}
 
-	got, err := ReadControlSlotResumePayload(&buf)
+	gotSessionID, got, err := ReadControlSlotResumePayload(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlSlotResumePayload: %v", err)
 	}
-	if got != slotID {
+	if gotSessionID != sessionID || got != slotID {
 		t.Errorf("expected slotID %d, got %d", slotID, got)
 	}
 }
@@ -760,4 +750,3 @@ func TestChunkHeader_CRC32MismatchDetection(t *testing.T) {
 		t.Fatal("corrupted payload should produce different CRC32")
 	}
 }
-

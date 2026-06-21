@@ -146,14 +146,15 @@ func TestReadControlMagic(t *testing.T) {
 
 func TestControlRotate_RoundTrip(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-rotate"
 	streamIdx := uint8(3)
 
-	if err := WriteControlRotate(&buf, streamIdx); err != nil {
+	if err := WriteControlRotate(&buf, sessionID, streamIdx); err != nil {
 		t.Fatalf("WriteControlRotate failed: %v", err)
 	}
 
-	if buf.Len() != 5 {
-		t.Fatalf("expected 5 bytes, got %d", buf.Len())
+	if buf.Len() != 6+len(sessionID) {
+		t.Fatalf("unexpected frame size %d", buf.Len())
 	}
 
 	got, err := ReadControlRotate(&buf)
@@ -161,8 +162,8 @@ func TestControlRotate_RoundTrip(t *testing.T) {
 		t.Fatalf("ReadControlRotate failed: %v", err)
 	}
 
-	if got != streamIdx {
-		t.Errorf("stream index: want %d, got %d", streamIdx, got)
+	if got.SessionID != sessionID || got.StreamIndex != streamIdx {
+		t.Errorf("rotate: want %s/%d, got %s/%d", sessionID, streamIdx, got.SessionID, got.StreamIndex)
 	}
 }
 
@@ -176,14 +177,15 @@ func TestControlRotate_InvalidMagic(t *testing.T) {
 
 func TestControlRotateACK_RoundTrip(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-ack"
 	streamIdx := uint8(7)
 
-	if err := WriteControlRotateACK(&buf, streamIdx); err != nil {
+	if err := WriteControlRotateACK(&buf, sessionID, streamIdx); err != nil {
 		t.Fatalf("WriteControlRotateACK failed: %v", err)
 	}
 
-	if buf.Len() != 5 {
-		t.Fatalf("expected 5 bytes, got %d", buf.Len())
+	if buf.Len() != 6+len(sessionID) {
+		t.Fatalf("unexpected frame size %d", buf.Len())
 	}
 
 	got, err := ReadControlRotateACK(&buf)
@@ -191,8 +193,8 @@ func TestControlRotateACK_RoundTrip(t *testing.T) {
 		t.Fatalf("ReadControlRotateACK failed: %v", err)
 	}
 
-	if got != streamIdx {
-		t.Errorf("stream index: want %d, got %d", streamIdx, got)
+	if got.SessionID != sessionID || got.StreamIndex != streamIdx {
+		t.Errorf("rotate ack: want %s/%d, got %s/%d", sessionID, streamIdx, got.SessionID, got.StreamIndex)
 	}
 }
 
@@ -206,8 +208,9 @@ func TestControlRotateACK_InvalidMagic(t *testing.T) {
 
 func TestControlRotate_PayloadAfterMagic(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-payload"
 	streamIdx := uint8(5)
-	WriteControlRotate(&buf, streamIdx)
+	WriteControlRotate(&buf, sessionID, streamIdx)
 
 	// Lê magic separado
 	magic, err := ReadControlMagic(&buf)
@@ -219,30 +222,31 @@ func TestControlRotate_PayloadAfterMagic(t *testing.T) {
 	}
 
 	// Lê payload
-	got, err := ReadControlRotatePayload(&buf)
+	gotSessionID, got, err := ReadControlRotatePayload(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlRotatePayload failed: %v", err)
 	}
-	if got != streamIdx {
+	if gotSessionID != sessionID || got != streamIdx {
 		t.Errorf("stream index: want %d, got %d", streamIdx, got)
 	}
 }
 
 func TestControlRotateACK_PayloadAfterMagic(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-ack-payload"
 	streamIdx := uint8(2)
-	WriteControlRotateACK(&buf, streamIdx)
+	WriteControlRotateACK(&buf, sessionID, streamIdx)
 
 	magic, _ := ReadControlMagic(&buf)
 	if magic != MagicControlRotateACK {
 		t.Fatalf("expected CRAK magic, got %q", magic)
 	}
 
-	got, err := ReadControlRotateACKPayload(&buf)
+	gotSessionID, got, err := ReadControlRotateACKPayload(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlRotateACKPayload failed: %v", err)
 	}
-	if got != streamIdx {
+	if gotSessionID != sessionID || got != streamIdx {
 		t.Errorf("stream index: want %d, got %d", streamIdx, got)
 	}
 }
@@ -369,19 +373,23 @@ func TestControlPing_PayloadAfterMagic(t *testing.T) {
 
 func TestControlProgress_RoundTrip(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-progress"
 	total := uint32(15000)
 	sent := uint32(3200)
 
-	if err := WriteControlProgress(&buf, total, sent, true); err != nil {
+	if err := WriteControlProgress(&buf, sessionID, total, sent, true); err != nil {
 		t.Fatalf("WriteControlProgress failed: %v", err)
 	}
-	if buf.Len() != 13 {
-		t.Fatalf("expected 13 bytes, got %d", buf.Len())
+	if buf.Len() != 14+len(sessionID) {
+		t.Fatalf("unexpected frame size %d", buf.Len())
 	}
 
 	got, err := ReadControlProgress(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlProgress failed: %v", err)
+	}
+	if got.SessionID != sessionID {
+		t.Errorf("session id: want %s, got %s", sessionID, got.SessionID)
 	}
 	if got.TotalObjects != total {
 		t.Errorf("total_objects: want %d, got %d", total, got.TotalObjects)
@@ -396,7 +404,7 @@ func TestControlProgress_RoundTrip(t *testing.T) {
 
 func TestControlProgress_WalkIncomplete(t *testing.T) {
 	var buf bytes.Buffer
-	if err := WriteControlProgress(&buf, 500, 100, false); err != nil {
+	if err := WriteControlProgress(&buf, "session-incomplete", 500, 100, false); err != nil {
 		t.Fatalf("WriteControlProgress failed: %v", err)
 	}
 
@@ -419,9 +427,10 @@ func TestControlProgress_InvalidMagic(t *testing.T) {
 
 func TestControlProgress_PayloadAfterMagic(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-progress-payload"
 	total := uint32(8000)
 	sent := uint32(4500)
-	WriteControlProgress(&buf, total, sent, true)
+	WriteControlProgress(&buf, sessionID, total, sent, true)
 
 	magic, _ := ReadControlMagic(&buf)
 	if magic != MagicControlProgress {
@@ -431,6 +440,9 @@ func TestControlProgress_PayloadAfterMagic(t *testing.T) {
 	got, err := ReadControlProgressPayload(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlProgressPayload failed: %v", err)
+	}
+	if got.SessionID != sessionID {
+		t.Errorf("session id: want %s, got %s", sessionID, got.SessionID)
 	}
 	if got.TotalObjects != total {
 		t.Errorf("total: want %d, got %d", total, got.TotalObjects)
@@ -480,6 +492,7 @@ func TestControlStatsPayload_RoundTrip(t *testing.T) {
 
 func TestControlAutoScaleStats_RoundTrip(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-autoscale"
 	stats := &ControlAutoScaleStats{
 		Efficiency:    0.85,
 		ProducerMBs:   12.5,
@@ -490,13 +503,12 @@ func TestControlAutoScaleStats_RoundTrip(t *testing.T) {
 		ProbeActive:   0,
 	}
 
-	if err := WriteControlAutoScaleStats(&buf, stats); err != nil {
+	if err := WriteControlAutoScaleStats(&buf, sessionID, stats); err != nil {
 		t.Fatalf("WriteControlAutoScaleStats failed: %v", err)
 	}
 
-	// Frame: 4B magic + 3×4B float32 + 4×1B uint8 = 20B
-	if buf.Len() != 20 {
-		t.Fatalf("expected 20 bytes, got %d", buf.Len())
+	if buf.Len() != 21+len(sessionID) {
+		t.Fatalf("unexpected frame size %d", buf.Len())
 	}
 
 	got, err := ReadControlAutoScaleStats(&buf)
@@ -504,6 +516,9 @@ func TestControlAutoScaleStats_RoundTrip(t *testing.T) {
 		t.Fatalf("ReadControlAutoScaleStats failed: %v", err)
 	}
 
+	if got.SessionID != sessionID {
+		t.Errorf("session id: want %s, got %s", sessionID, got.SessionID)
+	}
 	if got.Efficiency != stats.Efficiency {
 		t.Errorf("efficiency: want %f, got %f", stats.Efficiency, got.Efficiency)
 	}
@@ -529,6 +544,7 @@ func TestControlAutoScaleStats_RoundTrip(t *testing.T) {
 
 func TestControlAutoScaleStats_PayloadAfterMagic(t *testing.T) {
 	var buf bytes.Buffer
+	sessionID := "session-autoscale-payload"
 	stats := &ControlAutoScaleStats{
 		Efficiency:    1.25,
 		ProducerMBs:   20.0,
@@ -538,7 +554,7 @@ func TestControlAutoScaleStats_PayloadAfterMagic(t *testing.T) {
 		State:         AutoScaleStateProbing,
 		ProbeActive:   1,
 	}
-	WriteControlAutoScaleStats(&buf, stats)
+	WriteControlAutoScaleStats(&buf, sessionID, stats)
 
 	magic, _ := ReadControlMagic(&buf)
 	if magic != MagicControlAutoScaleStats {
@@ -548,6 +564,9 @@ func TestControlAutoScaleStats_PayloadAfterMagic(t *testing.T) {
 	got, err := ReadControlAutoScaleStatsPayload(&buf)
 	if err != nil {
 		t.Fatalf("ReadControlAutoScaleStatsPayload failed: %v", err)
+	}
+	if got.SessionID != sessionID {
+		t.Errorf("session id: want %s, got %s", sessionID, got.SessionID)
 	}
 	if got.Efficiency != stats.Efficiency {
 		t.Errorf("efficiency: want %f, got %f", stats.Efficiency, got.Efficiency)

@@ -30,6 +30,9 @@ func RunDaemon(configPath string, cfg *config.AgentConfig, logger *slog.Logger) 
 		"agent", cfg.Agent.Name,
 		"backups", len(cfg.Backups),
 	)
+	if err := validateParallelControlChannel(cfg); err != nil {
+		return err
+	}
 
 	// Canal de controle persistente com o server
 	var controlCh *ControlChannel
@@ -82,6 +85,10 @@ func RunDaemon(configPath string, cfg *config.AgentConfig, logger *slog.Logger) 
 			newCfg, loadErr := config.LoadAgentConfig(configPath)
 			if loadErr != nil {
 				logger.Error("reload failed, keeping current config", "error", loadErr)
+				continue
+			}
+			if err := validateParallelControlChannel(newCfg); err != nil {
+				logger.Error("reload rejected, keeping current config", "error", err)
 				continue
 			}
 
@@ -151,10 +158,37 @@ func RunDaemon(configPath string, cfg *config.AgentConfig, logger *slog.Logger) 
 	}
 }
 
+func validateParallelControlChannel(cfg *config.AgentConfig) error {
+	for _, entry := range cfg.Backups {
+		if entry.Parallels > 0 && (cfg.Daemon.ControlChannel.Enabled == nil || !*cfg.Daemon.ControlChannel.Enabled) {
+			return fmt.Errorf("backup %q uses parallels but daemon.control_channel.enabled is false", entry.Name)
+		}
+	}
+	return nil
+}
+
 // RunAllBackups executa todos os blocos de backup sequencialmente com retry.
 // Se showProgress for true, exibe barra de progresso no terminal.
 func RunAllBackups(ctx context.Context, cfg *config.AgentConfig, showProgress bool, logger *slog.Logger) error {
 	var firstErr error
+
+	// O modo --once não inicializa o daemon, mas sessões paralelas dependem do
+	// canal de controle para IngestionDone, rotação e SACK timeout dinâmico.
+	var controlCh *ControlChannel
+	for _, entry := range cfg.Backups {
+		if entry.Parallels > 0 {
+			controlCh = NewControlChannel(cfg, logger)
+			controlCh.Start()
+			defer controlCh.Stop()
+			connectCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			err := controlCh.WaitConnected(connectCtx)
+			cancel()
+			if err != nil {
+				return fmt.Errorf("connecting temporary control channel for parallel backup: %w", err)
+			}
+			break
+		}
+	}
 
 	for _, entry := range cfg.Backups {
 		entryLogger := logger.With("backup", entry.Name, "storage", entry.Storage)
@@ -188,7 +222,7 @@ func RunAllBackups(ctx context.Context, cfg *config.AgentConfig, showProgress bo
 			}()
 		}
 
-		err := RunBackupWithRetry(ctx, cfg, entry, entryLogger, progress, nil, nil)
+		err := RunBackupWithRetry(ctx, cfg, entry, entryLogger, progress, nil, controlCh)
 
 		if progress != nil {
 			progress.Stop()

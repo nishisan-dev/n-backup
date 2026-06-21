@@ -240,19 +240,19 @@ Agent                                      Server
 | ParallelInit | — | C→S | 5 bytes |
 | ParallelJoin | `PJIN` | C→S | variável |
 | ParallelACK | — | S→C | 9 bytes |
-| ChunkHeader (v5) | — | C→S | 9 bytes |
+| ChunkHeader (v7) | — | C→S | 13 bytes |
 | ChunkSACK | `CSAK` | S→C | 17 bytes |
 | Health (PING) | `PING` | C→S | 4 bytes |
 | Health (PONG) | — | S→C | 10 bytes |
 | ControlPing | `CPNG` | C→S | 12 bytes |
 | ControlPong | `CPNG` | S→C | 20 bytes |
-| ControlRotate | `CROT` | S→C | 5 bytes |
-| ControlRotateACK | `CRAK` | C→S | 5 bytes |
+| ControlRotate | `CROT` | S→C | 6 + SessionID bytes |
+| ControlRotateACK | `CRAK` | C→S | 6 + SessionID bytes |
 | ControlAdmit | `CADM` | S→C | 5 bytes |
 | ControlDefer | `CDFE` | S→C | 8 bytes |
 | ControlAbort | `CABT` | S→C | 8 bytes |
-| ControlSlotPark | `CSLP` | C→S | 5 bytes |
-| ControlSlotResume | `CSLR` | C→S | 5 bytes |
+| ControlSlotPark | `CSLP` | C→S | 6 + SessionID bytes |
+| ControlSlotResume | `CSLR` | C→S | 6 + SessionID bytes |
 
 Para detalhes completos dos frames, veja a [Especificação Técnica](specification.md).
 

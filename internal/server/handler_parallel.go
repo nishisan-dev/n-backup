@@ -43,6 +43,11 @@ import (
 	"github.com/nishisan-dev/n-backup/internal/protocol"
 )
 
+const (
+	minParallelChunkSize uint32 = 64 * 1024
+	maxParallelChunkSize uint32 = 16 * 1024 * 1024
+)
+
 // ParallelSession rastreia uma sessão de backup com streams paralelos.
 type ParallelSession struct {
 	SessionID       string
@@ -56,7 +61,8 @@ type ParallelSession struct {
 	MaxStreams      uint8
 	ChunkSize       uint32
 	StreamWg        sync.WaitGroup // barreira para todos os streams
-	Closing         atomic.Bool    // true após StreamWg.Wait() retornar — rejeita novos Add()
+	Closing         atomic.Bool    // true após início da finalização — rejeita novos Add()
+	lifecycleMu     sync.Mutex     // serializa Closing + StreamWg.Add contra Wait
 	StreamReady     chan struct{}  // fechado quando o primeiro stream conecta
 	streamReadyOnce sync.Once      // garante close único do StreamReady
 	Done            chan struct{}  // sinaliza conclusão
@@ -68,21 +74,54 @@ type ParallelSession struct {
 	WalkComplete    atomic.Int32  // 1 = prescan concluído, total confiável (via ControlProgress)
 	ClientVersion   string        // Versão do client (protocolo v3+)
 	AutoScaleInfo   atomic.Value  // *observability.AutoScaleInfo (atualizado via ControlAutoScaleStats)
-	IngestionDone    chan struct{} // fechado quando agent envia ControlIngestionDone
-	ingestionOnce    sync.Once     // garante close único do IngestionDone
-	Aborted          chan struct{} // fechado quando a sessão é abortada antes do finalize
-	abortOnce        sync.Once     // garante close único do Aborted
-	AbortErr         atomic.Value  // error do aborto (quando houver)
-	ControlLost      chan struct{} // fechado quando o control channel deste agent cai
-	controlLostMu    sync.Mutex    // protege ControlLost + controlLostOnce para reset thread-safe
-	controlLostOnce  sync.Once     // garante close único do ControlLost
+	IngestionDone   chan struct{} // fechado quando agent envia ControlIngestionDone
+	ingestionOnce   sync.Once     // garante close único do IngestionDone
+	Aborted         chan struct{} // fechado quando a sessão é abortada antes do finalize
+	abortOnce       sync.Once     // garante close único do Aborted
+	AbortErr        atomic.Value  // error do aborto (quando houver)
+	ControlLost     chan struct{} // fechado quando o control channel deste agent cai
+	controlLostMu   sync.Mutex    // protege ControlLost + controlLostOnce para reset thread-safe
+	controlLostOnce sync.Once     // garante close único do ControlLost
 
 	// Lifecycle phases — rastreamento de fase pós-streaming para WebUI
-	Phase      *SessionPhaseTracker // fase atual da sessão
+	Phase       *SessionPhaseTracker // fase atual da sessão
 	IntProgress *IntegrityProgress   // progresso da verificação de integridade (nil quando não ativo)
 	PCProgress  *PostCommitProgress  // progresso do upload pós-commit (nil quando não ativo)
 
 	Logger *slog.Logger // Session logger (enriquecido com session_log_dir quando habilitado)
+}
+
+// registerStream reserva uma unidade no WaitGroup enquanto a sessão ainda
+// aceita joins. O mesmo mutex é usado pela transição para finalização, evitando
+// Add concorrente com Wait quando o contador já chegou a zero.
+func (ps *ParallelSession) registerStream() bool {
+	ps.lifecycleMu.Lock()
+	defer ps.lifecycleMu.Unlock()
+	if ps.Closing.Load() {
+		return false
+	}
+	ps.StreamWg.Add(1)
+	return true
+}
+
+// beginFinalization impede joins futuros antes de chamar StreamWg.Wait.
+func (ps *ParallelSession) beginFinalization() {
+	ps.lifecycleMu.Lock()
+	ps.Closing.Store(true)
+	ps.lifecycleMu.Unlock()
+}
+
+func cancelAndCloseSlot(slot *Slot) {
+	slot.ConnMu.Lock()
+	cancel := slot.CancelFn
+	conn := slot.Conn
+	slot.ConnMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		conn.Close()
+	}
 }
 
 // signalControlLost fecha o channel ControlLost de forma segura (idempotente).
@@ -108,20 +147,19 @@ func (ps *ParallelSession) abort(err error) {
 	if err != nil {
 		ps.AbortErr.Store(err)
 	}
-	ps.Closing.Store(true)
+	ps.beginFinalization()
 	ps.abortOnce.Do(func() {
+		// Sessions created by the normal handler always initialize Aborted. Keep
+		// abort defensive as cleanup and tests may operate on reconstructed
+		// sessions that predate that initialization.
+		if ps.Aborted == nil {
+			ps.Aborted = make(chan struct{})
+		}
 		close(ps.Aborted)
 	})
 
 	for _, slot := range ps.Slots {
-		if slot.CancelFn != nil {
-			slot.CancelFn()
-		}
-		slot.ConnMu.Lock()
-		if slot.Conn != nil {
-			slot.Conn.Close()
-		}
-		slot.ConnMu.Unlock()
+		cancelAndCloseSlot(slot)
 	}
 }
 
@@ -315,7 +353,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		return
 	}
 
-	pSession.Closing.Store(true)
+	pSession.beginFinalization()
 	pSession.Phase.Set(PhaseAssembling)
 	pSession.StreamWg.Wait()
 	logger.Info("all parallel streams complete — proceeding to finalize")
@@ -474,6 +512,12 @@ func (h *Handler) receiveParallelStream(ctx context.Context, conn net.Conn, read
 			}
 			return bytesReceived, fmt.Errorf("reading chunk header from stream %d: %w", streamIndex, err)
 		}
+		if hdr.Length == 0 || hdr.Length > session.ChunkSize || hdr.Length > maxParallelChunkSize {
+			return bytesReceived, fmt.Errorf("invalid chunk length %d for stream %d (session chunk size %d)", hdr.Length, streamIndex, session.ChunkSize)
+		}
+		if hdr.SlotID != streamIndex {
+			return bytesReceived, fmt.Errorf("chunk seq %d claims slot %d on stream %d", hdr.GlobalSeq, hdr.SlotID, streamIndex)
+		}
 
 		// Marco de início do chunk: o header foi lido com sucesso e o server vai
 		// iniciar a leitura do payload. Isso ajuda a distinguir "nunca chegou" de
@@ -490,7 +534,7 @@ func (h *Handler) receiveParallelStream(ctx context.Context, conn net.Conn, read
 			return bytesReceived, err
 		}
 
-		// Validação de integridade per-chunk via CRC32 IEEE (Protocol v6).
+		// Validação de integridade per-chunk via CRC32 IEEE (Protocol v7).
 		// Rejeita chunk se mismatch — força reconexão do stream.
 		computedCRC := crc32.ChecksumIEEE(chunkData)
 		if computedCRC != hdr.CRC32 {
@@ -612,6 +656,10 @@ func (h *Handler) handleParallelJoin(ctx context.Context, conn net.Conn, logger 
 		protocol.WriteParallelACK(conn, protocol.ParallelStatusNotFound, 0)
 		return
 	}
+	if !h.sessionPeerMatchesAgent(conn, pSession.AgentName, logger) {
+		protocol.WriteParallelACK(conn, protocol.ParallelStatusNotFound, 0)
+		return
+	}
 
 	// Valida stream index
 	if pj.StreamIndex >= pSession.MaxStreams {
@@ -628,10 +676,10 @@ func (h *Handler) handleParallelJoin(ctx context.Context, conn net.Conn, logger 
 		logger = logger.With("stream", pj.StreamIndex, "remote", conn.RemoteAddr().String())
 	}
 
-	// Rejeita join se a sessão está em fase de fechamento.
-	// O check precisa acontecer antes de cancelar/substituir o stream existente
-	// e antes de responder ACK OK.
-	if pSession.Closing.Load() {
+	// Reserva a goroutine antes de responder ACK. registerStream e
+	// beginFinalization são serializados, portanto não há Add concorrente com
+	// Wait quando a sessão começa a montar o arquivo final.
+	if !pSession.registerStream() {
 		logger.Warn("session closing, rejecting late join", "stream", pj.StreamIndex)
 		protocol.WriteParallelACK(conn, protocol.ParallelStatusNotFound, 0)
 		return
@@ -641,17 +689,19 @@ func (h *Handler) handleParallelJoin(ctx context.Context, conn net.Conn, logger 
 	// Se este stream já foi conectado antes (re-join), cancela o contexto da goroutine
 	// anterior para que ela saia imediatamente em vez de esperar o read timeout.
 	slot := pSession.Slots[pj.StreamIndex]
-	if oldCancel := slot.CancelFn; oldCancel != nil {
+	slot.ConnMu.Lock()
+	oldCancel := slot.CancelFn
+	oldConn := slot.Conn
+	slot.ConnMu.Unlock()
+	if oldCancel != nil {
 		logger.Info("cancelling previous stream goroutine for re-join", "stream", pj.StreamIndex)
 		oldCancel()
 	}
 
 	// Fecha a conexão anterior para desbloquear reads pendentes
-	slot.ConnMu.Lock()
-	if slot.Conn != nil {
-		slot.Conn.Close()
+	if oldConn != nil {
+		oldConn.Close()
 	}
-	slot.ConnMu.Unlock()
 
 	// Verifica se é re-join (stream já conectou antes) — resume offset
 	var lastOffset uint64
@@ -663,13 +713,23 @@ func (h *Handler) handleParallelJoin(ctx context.Context, conn net.Conn, logger 
 	// ACK OK com lastOffset para negociação de resume
 	if err := protocol.WriteParallelACK(conn, protocol.ParallelStatusOK, lastOffset); err != nil {
 		logger.Error("writing ParallelACK", "error", err)
+		pSession.StreamWg.Done()
 		return
 	}
 
 	// Registra conexão do slot
+	// Cria contexto cancelável para esta goroutine específica e publica Conn +
+	// CancelFn no mesmo lock, para que abort/cleanup não deixem uma conexão nova
+	// escapar entre os dois campos.
+	streamCtx, streamCancel := context.WithCancel(ctx)
 	slot.ConnMu.Lock()
 	slot.Conn = conn
+	slot.CancelFn = streamCancel
 	slot.ConnMu.Unlock()
+	if _, aborted := pSession.aborted(); aborted {
+		streamCancel()
+		conn.Close()
+	}
 	slot.SetStatus(SlotReceiving)
 
 	// Atualiza uptime e reconnects/rotations do slot
@@ -695,18 +755,6 @@ func (h *Handler) handleParallelJoin(ctx context.Context, conn net.Conn, logger 
 
 	// Atualiza last activity do slot
 	slot.LastActivity.Store(time.Now().UnixNano())
-
-	// Cria contexto cancelável para esta goroutine específica.
-	// Será cancelado se outro re-join chegar para o mesmo stream index.
-	streamCtx, streamCancel := context.WithCancel(ctx)
-	slot.CancelFn = streamCancel
-
-	// StreamWg.Add(1) SEMPRE — cada goroutine (inclusive a cancelada por re-join)
-	// faz exatamente um Done(). Com cancelamento via contexto, a goroutine antiga
-	// sai rapidamente, então o counter fica consistente:
-	//   join:    Add(1) → counter=1 → Done() → counter=0
-	//   re-join: Add(1) → counter=2 → old Done() → counter=1 → new Done() → counter=0
-	pSession.StreamWg.Add(1)
 
 	// Sinaliza que pelo menos 1 stream conectou APÓS incrementar o WaitGroup.
 	// Isso evita race onde handleParallelBackup faz Wait() com counter ainda 0.

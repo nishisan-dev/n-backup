@@ -29,6 +29,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nishisan-dev/n-backup/internal/agent"
 	"github.com/nishisan-dev/n-backup/internal/config"
 	"github.com/nishisan-dev/n-backup/internal/protocol"
 	"github.com/nishisan-dev/n-backup/internal/server"
@@ -193,6 +194,146 @@ func TestEndToEnd_FullBackupSession(t *testing.T) {
 
 	backupPath := filepath.Join(backupDir, backupFiles[0])
 	verifyTarGz(t, backupPath, sourceDir)
+}
+
+// TestEndToEnd_AgentSingleStreamCompletes cobre o caminho real do agent. O
+// teste manual acima envia CloseWrite explicitamente; este garante que o
+// código de produção também sinaliza EOF depois do trailer.
+func TestEndToEnd_AgentSingleStreamCompletes(t *testing.T) {
+	pkiDir := t.TempDir()
+	storageDir := t.TempDir()
+	agentName := "test-agent-real-single"
+	pki := generatePKI(t, pkiDir, agentName)
+
+	serverTLS, err := tls.LoadX509KeyPair(pki.serverCertPath, pki.serverKeyPath)
+	if err != nil {
+		t.Fatalf("loading server certificate: %v", err)
+	}
+	caPool := loadCAPool(t, pki.caCertPath)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverTLS},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("TLS listen: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	go server.RunWithListener(ctx, ln, &config.ServerConfig{
+		Storages: map[string]config.StorageInfo{
+			testStorageName: {BaseDir: storageDir, MaxBackups: 3},
+		},
+	}, testLogger())
+
+	sourceDir := t.TempDir()
+	createTestFiles(t, sourceDir)
+	cfg := &config.AgentConfig{
+		Agent:  config.AgentInfo{Name: agentName},
+		Server: config.ServerAddr{Address: ln.Addr().String()},
+		TLS: config.TLSClient{
+			CACert:     pki.caCertPath,
+			ClientCert: pki.clientCertPath,
+			ClientKey:  pki.clientKeyPath,
+		},
+		Resume: config.ResumeConfig{BufferSizeRaw: 4 * 1024 * 1024},
+	}
+	entry := config.BackupEntry{
+		Name:    testBackupName,
+		Storage: testStorageName,
+		Sources: []config.BackupSource{{Path: sourceDir}},
+	}
+
+	if err := agent.RunBackup(ctx, cfg, entry, testLogger(), nil, nil, nil); err != nil {
+		t.Fatalf("agent RunBackup: %v", err)
+	}
+
+	backupDir := filepath.Join(storageDir, agentName, testBackupName)
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		t.Fatalf("reading backup directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected one committed backup, got %d", len(entries))
+	}
+	verifyTarGz(t, filepath.Join(backupDir, entries[0].Name()), sourceDir)
+}
+
+// TestEndToEnd_RunAllBackupsParallelStartsTemporaryControlChannel garante que
+// --once suporta paralelismo mesmo sem o lifecycle completo do daemon.
+func TestEndToEnd_RunAllBackupsParallelStartsTemporaryControlChannel(t *testing.T) {
+	pkiDir := t.TempDir()
+	storageDir := t.TempDir()
+	agentName := "test-agent-once-parallel"
+	pki := generatePKI(t, pkiDir, agentName)
+
+	serverTLS, err := tls.LoadX509KeyPair(pki.serverCertPath, pki.serverKeyPath)
+	if err != nil {
+		t.Fatalf("loading server certificate: %v", err)
+	}
+	caPool := loadCAPool(t, pki.caCertPath)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		MinVersion:   tls.VersionTLS13,
+		Certificates: []tls.Certificate{serverTLS},
+		ClientCAs:    caPool,
+		ClientAuth:   tls.RequireAndVerifyClientCert,
+	})
+	if err != nil {
+		t.Fatalf("TLS listen: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	go server.RunWithListener(ctx, ln, &config.ServerConfig{
+		Storages: map[string]config.StorageInfo{
+			testStorageName: {BaseDir: storageDir, MaxBackups: 3},
+		},
+	}, testLogger())
+
+	sourceDir := t.TempDir()
+	createTestFiles(t, sourceDir)
+	enabled := false // --once cria o canal temporário mesmo com o daemon desabilitado.
+	cfg := &config.AgentConfig{
+		Agent:  config.AgentInfo{Name: agentName},
+		Server: config.ServerAddr{Address: ln.Addr().String()},
+		TLS: config.TLSClient{
+			CACert:     pki.caCertPath,
+			ClientCert: pki.clientCertPath,
+			ClientKey:  pki.clientKeyPath,
+		},
+		Daemon: config.DaemonInfo{ControlChannel: config.ControlChannelConfig{
+			Enabled:           &enabled,
+			KeepaliveInterval: 100 * time.Millisecond,
+			ReconnectDelay:    50 * time.Millisecond,
+			MaxReconnectDelay: time.Second,
+		}},
+		Retry:  config.RetryInfo{MaxAttempts: 1},
+		Resume: config.ResumeConfig{BufferSizeRaw: 4 * 1024 * 1024, ChunkSizeRaw: 64 * 1024},
+		Backups: []config.BackupEntry{{
+			Name:      testBackupName,
+			Storage:   testStorageName,
+			Sources:   []config.BackupSource{{Path: sourceDir}},
+			Parallels: 1,
+		}},
+	}
+
+	if err := agent.RunAllBackups(ctx, cfg, false, testLogger()); err != nil {
+		t.Fatalf("RunAllBackups parallel: %v", err)
+	}
+
+	backupDir := filepath.Join(storageDir, agentName, testBackupName)
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		t.Fatalf("reading backup directory: %v", err)
+	}
+	if len(entries) != 1 {
+		t.Fatalf("expected one committed backup, got %d", len(entries))
+	}
+	verifyTarGz(t, filepath.Join(backupDir, entries[0].Name()), sourceDir)
 }
 
 // TestEndToEnd_StorageNotFound testa que o server rejeita storage inexistente.
@@ -971,5 +1112,3 @@ func TestEndToEnd_ParallelCRC32Mismatch(t *testing.T) {
 	}
 	t.Logf("server correctly rejected corrupted chunk: %v", readErr)
 }
-
-

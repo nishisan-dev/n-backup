@@ -181,17 +181,7 @@ func (h *Handler) CleanupExpiredSessions(ttl time.Duration, logger *slog.Logger)
 				if h.Events != nil {
 					h.Events.PushEvent("error", "session_expired", s.AgentName, fmt.Sprintf("%s/%s expired (idle %s)", s.StorageName, s.BackupName, time.Since(lastAct).Round(time.Second)), 0)
 				}
-				s.Closing.Store(true)
-				for _, slot := range s.Slots {
-					if slot.CancelFn != nil {
-						slot.CancelFn()
-					}
-					slot.ConnMu.Lock()
-					if slot.Conn != nil {
-						slot.Conn.Close()
-					}
-					slot.ConnMu.Unlock()
-				}
+				s.abort(fmt.Errorf("parallel session expired"))
 				s.Assembler.Cleanup()
 				h.sessions.Delete(key)
 			}
