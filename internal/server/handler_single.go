@@ -166,6 +166,13 @@ func (h *Handler) handleBackup(ctx context.Context, conn net.Conn, logger *slog.
 			return
 		}
 		logger.Info("parallel mode detected", "maxStreams", pi.MaxStreams, "chunkSize", pi.ChunkSize)
+		if pi.ChunkSize < minParallelChunkSize || pi.ChunkSize > maxParallelChunkSize {
+			logger.Warn("invalid parallel chunk size", "chunkSize", pi.ChunkSize)
+			if err := protocol.WriteParallelInitACK(conn, protocol.ParallelInitStatusError); err != nil {
+				logger.Error("writing ParallelInit ACK", "error", err)
+			}
+			return
+		}
 
 		h.handleParallelBackup(ctx, conn, br, sessionID, agentName, storageName, backupName, clientVersion, storageInfo, pi, lockKey, logger)
 		return
@@ -255,6 +262,10 @@ func (h *Handler) handleResume(ctx context.Context, conn net.Conn, logger *slog.
 	if !ok {
 		logger.Warn("resume: session is not a PartialSession (type mismatch)",
 			"session", resume.SessionID)
+		protocol.WriteResumeACK(conn, protocol.ResumeStatusNotFound, 0)
+		return
+	}
+	if !h.sessionPeerMatchesAgent(conn, session.AgentName, logger) {
 		protocol.WriteResumeACK(conn, protocol.ResumeStatusNotFound, 0)
 		return
 	}

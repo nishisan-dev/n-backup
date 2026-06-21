@@ -259,47 +259,45 @@ func (h *Handler) handleControlChannel(ctx context.Context, conn net.Conn, logge
 				ProbeActive:   asStats.ProbeActive == 1,
 			}
 
-			// Armazena na ParallelSession deste agent
-			h.sessions.Range(func(_, value any) bool {
-				ps, ok := value.(*ParallelSession)
-				if !ok || ps.AgentName != agentName {
-					return true
+			if raw, found := h.sessions.Load(asStats.SessionID); found {
+				if ps, ok := raw.(*ParallelSession); ok && ps.AgentName == agentName {
+					ps.AutoScaleInfo.Store(info)
+				} else {
+					logger.Warn("control channel: auto-scale stats session does not belong to agent", "session", asStats.SessionID)
 				}
-				ps.AutoScaleInfo.Store(info)
-				return false
-			})
+			} else {
+				logger.Warn("control channel: auto-scale stats for unknown session", "session", asStats.SessionID)
+			}
 
 		case protocol.MagicControlRotateACK:
 			// Agent confirmou drain de stream após ControlRotate
-			streamIdx, err := protocol.ReadControlRotateACKPayload(conn)
+			sessionID, streamIdx, err := protocol.ReadControlRotateACKPayload(conn)
 			if err != nil {
 				logger.Warn("control channel: reading rotate ACK payload", "error", err)
 				return
 			}
 
-			logger.Info("control channel: received ControlRotateACK", "stream", streamIdx)
-
-			// Sinaliza o canal pendente em qualquer ParallelSession deste agent
-			h.sessions.Range(func(_, value any) bool {
-				ps, ok := value.(*ParallelSession)
-				if !ok || ps.AgentName != agentName {
-					return true
+			logger.Info("control channel: received ControlRotateACK", "session", sessionID, "stream", streamIdx)
+			raw, found := h.sessions.Load(sessionID)
+			if !found {
+				logger.Warn("control channel: rotate ACK for unknown session", "session", sessionID)
+				continue
+			}
+			ps, ok := raw.(*ParallelSession)
+			if !ok || ps.AgentName != agentName || int(streamIdx) >= len(ps.Slots) {
+				logger.Warn("control channel: invalid rotate ACK", "session", sessionID, "stream", streamIdx)
+				continue
+			}
+			slot := ps.Slots[streamIdx]
+			slot.RotatePendMu.Lock()
+			ch := slot.RotatePend
+			slot.RotatePendMu.Unlock()
+			if ch != nil {
+				select {
+				case ch <- struct{}{}:
+				default:
 				}
-				if int(streamIdx) < len(ps.Slots) {
-					slot := ps.Slots[streamIdx]
-					slot.RotatePendMu.Lock()
-					ch := slot.RotatePend
-					slot.RotatePendMu.Unlock()
-					if ch != nil {
-						select {
-						case ch <- struct{}{}:
-						default:
-						}
-						return false // encontrou e sinalizou, pode parar
-					}
-				}
-				return true // esta sessão não tem RotatePend para este idx, continua
-			})
+			}
 
 		case protocol.MagicControlProgress:
 			// Agent enviou progresso de backup (objetos escaneados/enviados)
@@ -309,19 +307,20 @@ func (h *Handler) handleControlChannel(ctx context.Context, conn net.Conn, logge
 				return
 			}
 
-			// Atualiza a ParallelSession deste agent
-			h.sessions.Range(func(_, value any) bool {
-				ps, ok := value.(*ParallelSession)
+			if raw, found := h.sessions.Load(prog.SessionID); found {
+				ps, ok := raw.(*ParallelSession)
 				if !ok || ps.AgentName != agentName {
-					return true
+					logger.Warn("control channel: progress session does not belong to agent", "session", prog.SessionID)
+					continue
 				}
 				ps.TotalObjects.Store(prog.TotalObjects)
 				ps.ObjectsSent.Store(prog.ObjectsSent)
 				if prog.WalkComplete {
 					ps.WalkComplete.Store(1)
 				}
-				return false
-			})
+			} else {
+				logger.Warn("control channel: progress for unknown session", "session", prog.SessionID)
+			}
 
 			logger.Debug("control channel: progress update",
 				"total_objects", prog.TotalObjects,
@@ -342,9 +341,13 @@ func (h *Handler) handleControlChannel(ctx context.Context, conn net.Conn, logge
 			// Lookup direto por sessionID — sem ambiguidade em multi-sessão
 			if val, ok := h.sessions.Load(cidnSessionID); ok {
 				if ps, ok := val.(*ParallelSession); ok {
-					ps.ingestionOnce.Do(func() {
-						close(ps.IngestionDone)
-					})
+					if ps.AgentName != agentName {
+						logger.Warn("control channel: IngestionDone session does not belong to agent", "session", cidnSessionID)
+					} else {
+						ps.ingestionOnce.Do(func() {
+							close(ps.IngestionDone)
+						})
+					}
 				}
 			} else {
 				logger.Warn("control channel: ControlIngestionDone for unknown session", "session", cidnSessionID)
@@ -356,45 +359,33 @@ func (h *Handler) handleControlChannel(ctx context.Context, conn net.Conn, logge
 
 		case protocol.MagicControlSlotPark:
 			// Agent desativou um slot (scale-down via auto-scaler)
-			slotID, err := protocol.ReadControlSlotParkPayload(conn)
+			sessionID, slotID, err := protocol.ReadControlSlotParkPayload(conn)
 			if err != nil {
 				logger.Warn("control channel: reading ControlSlotPark payload", "error", err)
 				return
 			}
 
-			logger.Info("control channel: received ControlSlotPark", "slot", slotID)
-
-			h.sessions.Range(func(_, value any) bool {
-				ps, ok := value.(*ParallelSession)
-				if !ok || ps.AgentName != agentName {
-					return true
-				}
-				if int(slotID) < len(ps.Slots) {
+			logger.Info("control channel: received ControlSlotPark", "session", sessionID, "slot", slotID)
+			if raw, found := h.sessions.Load(sessionID); found {
+				if ps, ok := raw.(*ParallelSession); ok && ps.AgentName == agentName && int(slotID) < len(ps.Slots) {
 					ps.Slots[slotID].SetStatus(SlotDisabled)
 				}
-				return false
-			})
+			}
 
 		case protocol.MagicControlSlotResume:
 			// Agent reativou um slot (scale-up via auto-scaler)
-			slotID, err := protocol.ReadControlSlotResumePayload(conn)
+			sessionID, slotID, err := protocol.ReadControlSlotResumePayload(conn)
 			if err != nil {
 				logger.Warn("control channel: reading ControlSlotResume payload", "error", err)
 				return
 			}
 
-			logger.Info("control channel: received ControlSlotResume", "slot", slotID)
-
-			h.sessions.Range(func(_, value any) bool {
-				ps, ok := value.(*ParallelSession)
-				if !ok || ps.AgentName != agentName {
-					return true
-				}
-				if int(slotID) < len(ps.Slots) {
+			logger.Info("control channel: received ControlSlotResume", "session", sessionID, "slot", slotID)
+			if raw, found := h.sessions.Load(sessionID); found {
+				if ps, ok := raw.(*ParallelSession); ok && ps.AgentName == agentName && int(slotID) < len(ps.Slots) {
 					ps.Slots[slotID].SetStatus(SlotIdle)
 				}
-				return false
-			})
+			}
 
 		default:
 			logger.Warn("control channel: unknown magic", "magic", string(magic[:]))
@@ -509,7 +500,7 @@ func (h *Handler) rotateStream(sessionKey any, ps *ParallelSession, idx uint8, m
 		if muRaw, ok := h.controlConnsMu.Load(ps.AgentName); ok {
 			mu := muRaw.(*sync.Mutex)
 			mu.Lock()
-			err := protocol.WriteControlRotate(ctrlInfo.(*ControlConnInfo).Conn, idx)
+			err := protocol.WriteControlRotate(ctrlInfo.(*ControlConnInfo).Conn, ps.SessionID, idx)
 			mu.Unlock()
 			writeOK = (err == nil)
 			if err != nil {

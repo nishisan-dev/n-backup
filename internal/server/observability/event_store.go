@@ -103,14 +103,9 @@ func loadJSONL(path string) ([]EventEntry, int, error) {
 
 // Push adiciona um evento ao ring buffer e persiste no arquivo JSONL.
 func (s *EventStore) Push(e EventEntry) {
-	s.ring.Push(e) // ring preenche timestamp se vazio
-
-	// Re-lê do ring para pegar o timestamp preenchido
-	recent := s.ring.Recent(1)
-	if len(recent) == 0 {
-		return
-	}
-	filled := recent[0]
+	// Persistimos o mesmo valor que entrou no ring. Reconsultar Recent(1)
+	// permitiria que uma goroutine concorrente gravasse o evento errado.
+	filled := s.ring.Push(e)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

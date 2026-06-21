@@ -112,7 +112,7 @@ Client                                     Server
 ```
 
 - **Magic**: `0x4E 0x42 0x4B 0x50` ("NBKP")
-- **Ver**: Versão do protocolo (`0x06` — v6 com CRC32 per-chunk e ChunkHeader 13B)
+- **Ver**: Versão do protocolo (`0x07` — v7 com CRC32 per-chunk, ChunkHeader 13B e frames de controle identificados por sessão)
 - **AgentName**: Identificador UTF-8 do agent, delimitado por `\n`
 - **StorageName**: Nome do storage de destino no server, delimitado por `\n`
 - **BackupName**: Nome do backup entry, delimitado por `\n`
@@ -264,7 +264,7 @@ Client                                     Server
 
 O agent faz até **3 tentativas** de reconnect por stream com backoff exponencial (1s, 2s, 4s). Se todas falharem, o stream é marcado como **permanentemente morto**. O backup continua nos streams restantes. Se todos os streams morrerem, o backup falha com `ErrAllStreamsDead`.
 
-#### ChunkHeader Framing (v6)
+#### ChunkHeader Framing (v7)
 
 Nos streams paralelos, cada chunk é precedido por um header:
 
@@ -320,7 +320,7 @@ Usado tanto para **first-join** quanto para **re-join** (resume após queda).
 | `JoinReasonNone` | `0x00` | First-join ou reconexão por erro |
 | `JoinReasonRotation` | `0x01` | Reconexão intencional por port rotation |
 
-O byte `Flags` permite ao server distinguir reconexões por falha de rede de rotações intencionais de porta (`per-n-chunks`). Clients que não enviam o byte de flags são interpretados como `JoinReasonNone` (backward-compatible).
+O byte `Flags` permite ao server distinguir reconexões por falha de rede de rotações intencionais de porta (`per-n-chunks`). No protocolo v7 ele é obrigatório: como o frame não tem tamanho explícito, tratá-lo como opcional poderia bloquear o server aguardando um byte que um client legado só enviaria após receber o ACK.
 
 #### ParallelACK (Server → Client)
 
@@ -424,8 +424,8 @@ Agent                                     Server
   │                    diskFree)              │
   │     ... ping/pong contínuo ...           │
   │                                          │
-  │◀─── ControlRotate (CROT + streamIdx) ──│  ← server pede drenagem
-  │──── ControlRotateACK (CRAK + streamIdx)▶│  ← agent confirma drenagem
+  │◀─── ControlRotate (CROT + session + idx)│  ← server pede drenagem
+  │──── ControlRotateACK (CRAK + session + idx)▶│  ← agent confirma drenagem
 ```
 
 #### Frames de Controle
@@ -458,10 +458,10 @@ Agent                                     Server
 ##### ControlRotate (Server → Agent)
 
 ```
-┌──────────┬────────────┐
-│ "CROT"   │ StreamIndex │
-│ 4 bytes  │ 1 byte      │
-└──────────┴────────────┘
+┌──────────┬──────────────┬──────────────┬────────────┐
+│ "CROT"   │ SessionIDLen │ SessionID    │ StreamIndex │
+│ 4 bytes  │ 1 byte       │ até 255 bytes│ 1 byte      │
+└──────────┴──────────────┴──────────────┴────────────┘
 ```
 
 - **Magic**: `0x43 0x52 0x4F 0x54` ("CROT")
@@ -470,10 +470,10 @@ Agent                                     Server
 ##### ControlRotateACK (Agent → Server)
 
 ```
-┌──────────┬────────────┐
-│ "CRAK"   │ StreamIndex │
-│ 4 bytes  │ 1 byte      │
-└──────────┴────────────┘
+┌──────────┬──────────────┬──────────────┬────────────┐
+│ "CRAK"   │ SessionIDLen │ SessionID    │ StreamIndex │
+│ 4 bytes  │ 1 byte       │ até 255 bytes│ 1 byte      │
+└──────────┴──────────────┴──────────────┴────────────┘
 ```
 
 - **Magic**: `0x43 0x52 0x41 0x4B` ("CRAK")
@@ -519,10 +519,10 @@ Solicita que o agent espere antes de iniciar backup.
 ##### ControlProgress (Agent → Server)
 
 ```
-┌──────────┬──────────────┬────────────┬──────────────┐
-│ "CPRG"   │ TotalObjects  │ ObjectsSent │ WalkComplete  │
-│ 4 bytes  │ 4B uint32     │ 4B uint32   │ 1 byte        │
-└──────────┴──────────────┴────────────┴──────────────┘
+┌──────────┬──────────────┬──────────────┬──────────────┬────────────┬──────────────┐
+│ "CPRG"   │ SessionIDLen │ SessionID    │ TotalObjects │ ObjectsSent│ WalkComplete │
+│ 4 bytes  │ 1 byte       │ até 255 bytes│ 4B uint32    │ 4B uint32  │ 1 byte       │
+└──────────┴──────────────┴──────────────┴──────────────┴────────────┴──────────────┘
 ```
 
 - **Magic**: `0x43 0x50 0x52 0x47` ("CPRG")
@@ -534,12 +534,7 @@ Enviado periodicamente pelo agent junto com ControlPing. O server popula `TotalO
 
 ##### ControlAutoScaleStats (Agent → Server) (v2.1.2+)
 
-```
-┌──────────┬────────────┬─────────────┬──────────┬──────────────┬────────────┬───────┬─────────────┐
-│ "CASS"   │ Efficiency  │ ProducerMBs  │ DrainMBs  │ ActiveStreams │ MaxStreams  │ State │ ProbeActive │
-│ 4 bytes  │ 4B float32  │ 4B float32   │ 4B float32│ 1 byte       │ 1 byte     │ 1B    │ 1 byte      │
-└──────────┴────────────┴─────────────┴──────────┴──────────────┴────────────┴───────┴─────────────┘
-```
+`CASS` prefixa o payload anterior de 16 bytes com `SessionIDLen` (1 byte) e `SessionID` (até 255 bytes), para associar métricas à sessão correta.
 
 - **Magic**: `0x43 0x41 0x53 0x53` ("CASS")
 - **Efficiency**: razão producer/drain (> 1.0 = produzindo mais rápido que drenando)
@@ -565,16 +560,11 @@ Enviado periodicamente junto com ControlPing. O server armazena as métricas na 
 
 Sinaliza **explicitamente** ao server que o agent terminou de enviar todos os chunks com sucesso na sessão paralela. Permite que o server acione commit e rotação sem aguardar EOF/timeout.
 
-Enviado pelo agent via canal de controle **imediatamente após o Trailer ser entregue** na sessão paralela.
+Enviado pelo agent via canal de controle após todos os chunks receberem confirmação, antes do Trailer na conexão primária.
 
 ##### ControlSlotPark (Agent → Server) (v3.0.0+)
 
-```
-┌──────────┬────────┐
-│ "CSLP"   │ SlotID  │
-│ 4 bytes  │ 1 byte  │
-└──────────┴────────┘
-```
+`CSLP` prefixa `SlotID` com `SessionIDLen` (1 byte) e `SessionID` (até 255 bytes).
 
 - **Magic**: `0x43 0x53 0x4C 0x50` ("CSLP")
 - **SlotID**: índice do slot que está sendo estacionado (scale-down)
@@ -583,12 +573,7 @@ Sinaliza ao server que o agent vai parar de enviar chunks por este slot. O serve
 
 ##### ControlSlotResume (Agent → Server) (v3.0.0+)
 
-```
-┌──────────┬────────┐
-│ "CSLR"   │ SlotID  │
-│ 4 bytes  │ 1 byte  │
-└──────────┴────────┘
-```
+`CSLR` prefixa `SlotID` com `SessionIDLen` (1 byte) e `SessionID` (até 255 bytes).
 
 - **Magic**: `0x43 0x53 0x4C 0x52` ("CSLR")
 - **SlotID**: índice do slot que está sendo retomado (scale-up)

@@ -26,8 +26,8 @@ func NewSessionHistoryRing(capacity int) *SessionHistoryRing {
 	}
 }
 
-// Push adiciona uma entrada ao ring buffer.
-func (r *SessionHistoryRing) Push(e SessionHistoryEntry) {
+// Push adiciona uma entrada ao ring buffer e retorna o valor inserido.
+func (r *SessionHistoryRing) Push(e SessionHistoryEntry) SessionHistoryEntry {
 	r.mu.Lock()
 	r.buf[r.pos] = e
 	r.pos = (r.pos + 1) % r.cap
@@ -35,6 +35,7 @@ func (r *SessionHistoryRing) Push(e SessionHistoryEntry) {
 		r.len++
 	}
 	r.mu.Unlock()
+	return e
 }
 
 // Recent retorna as últimas N entradas em ordem cronológica (mais antigo primeiro).

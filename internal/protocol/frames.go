@@ -43,8 +43,9 @@ type ParallelACK struct {
 }
 
 // ProtocolVersion é a versão atual do protocolo.
-// v6: CRC32 per-chunk no ChunkHeader para validação de integridade inline.
-const ProtocolVersion byte = 0x06
+// v7: frames de controle por sessão carregam SessionID, permitindo backups
+// paralelos simultâneos do mesmo agent sem ambiguidade.
+const ProtocolVersion byte = 0x07
 
 // Status codes para ACK (Server → Client após Handshake).
 const (
@@ -78,10 +79,10 @@ const (
 
 // Erros do protocolo.
 var (
-	ErrInvalidMagic      = errors.New("protocol: invalid magic bytes")
-	ErrInvalidVersion    = errors.New("protocol: unsupported protocol version")
-	ErrTruncatedFrame    = errors.New("protocol: truncated frame")
-	ErrChunkCRCMismatch  = errors.New("protocol: chunk CRC32 mismatch")
+	ErrInvalidMagic     = errors.New("protocol: invalid magic bytes")
+	ErrInvalidVersion   = errors.New("protocol: unsupported protocol version")
+	ErrTruncatedFrame   = errors.New("protocol: truncated frame")
+	ErrChunkCRCMismatch = errors.New("protocol: chunk CRC32 mismatch")
 )
 
 // Handshake representa o frame de handshake enviado pelo client.
@@ -162,7 +163,6 @@ type ParallelInitACK struct {
 
 // ParallelJoin é enviado por conexões secundárias para se juntar a uma sessão existente.
 // Formato: Magic "PJIN" [4B] [Version 1B] [SessionID UTF-8 '\n'] [StreamIndex uint8 1B] [Flags uint8 1B]
-// Flags é opcional para retrocompatibilidade: agents antigos (sem Flags) são lidos como 0x00.
 type ParallelJoin struct {
 	SessionID   string
 	StreamIndex uint8
@@ -194,14 +194,16 @@ type ChunkHeader struct {
 
 // ControlSlotPark é enviado pelo agent ao server para indicar que vai parar
 // de enviar por um slot (scale-down). O server atualiza o estado do slot.
-// Formato: [Magic "CSLP" 4B] [SlotID uint8 1B]
+// Formato: [Magic "CSLP" 4B] [SessionIDLen 1B] [SessionID] [SlotID 1B]
 type ControlSlotPark struct {
-	SlotID uint8
+	SessionID string
+	SlotID    uint8
 }
 
 // ControlSlotResume é enviado pelo agent ao server para indicar que vai
 // retomar envio por um slot (scale-up). O server atualiza o estado do slot.
-// Formato: [Magic "CSLR" 4B] [SlotID uint8 1B]
+// Formato: [Magic "CSLR" 4B] [SessionIDLen 1B] [SessionID] [SlotID 1B]
 type ControlSlotResume struct {
-	SlotID uint8
+	SessionID string
+	SlotID    uint8
 }

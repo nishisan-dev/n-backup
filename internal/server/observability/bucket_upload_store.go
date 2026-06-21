@@ -48,8 +48,8 @@ func NewBucketUploadRing(capacity int) *BucketUploadRing {
 	}
 }
 
-// Push adiciona uma entrada ao ring buffer.
-func (r *BucketUploadRing) Push(e BucketUploadEntry) {
+// Push adiciona uma entrada ao ring buffer e retorna o valor inserido.
+func (r *BucketUploadRing) Push(e BucketUploadEntry) BucketUploadEntry {
 	if e.Timestamp == "" {
 		e.Timestamp = time.Now().Format(time.RFC3339)
 	}
@@ -60,6 +60,7 @@ func (r *BucketUploadRing) Push(e BucketUploadEntry) {
 		r.len++
 	}
 	r.mu.Unlock()
+	return e
 }
 
 // Recent retorna as últimas N entradas em ordem cronológica (mais antigo primeiro).
@@ -161,12 +162,7 @@ func loadBucketUploadJSONL(path string) ([]BucketUploadEntry, int, error) {
 
 // Push persiste e guarda em memória um upload de bucket.
 func (s *BucketUploadStore) Push(e BucketUploadEntry) {
-	s.ring.Push(e)
-	recent := s.ring.Recent(1)
-	if len(recent) == 0 {
-		return
-	}
-	filled := recent[0]
+	filled := s.ring.Push(e)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

@@ -260,23 +260,3 @@ func WriteChunkHeader(w io.Writer, globalSeq, length uint32, slotID uint8, crc32
 	}
 	return nil
 }
-
-// WriteControlSlotPark escreve o frame ControlSlotPark (Agent → Server).
-// Formato: [Magic "CSLP" 4B] [SlotID uint8 1B]
-func WriteControlSlotPark(w io.Writer, slotID uint8) error {
-	buf := make([]byte, 5) // 4B magic + 1B slot
-	copy(buf[0:4], MagicControlSlotPark[:])
-	buf[4] = slotID
-	_, err := w.Write(buf)
-	return err
-}
-
-// WriteControlSlotResume escreve o frame ControlSlotResume (Agent → Server).
-// Formato: [Magic "CSLR" 4B] [SlotID uint8 1B]
-func WriteControlSlotResume(w io.Writer, slotID uint8) error {
-	buf := make([]byte, 5) // 4B magic + 1B slot
-	copy(buf[0:4], MagicControlSlotResume[:])
-	buf[4] = slotID
-	_, err := w.Write(buf)
-	return err
-}

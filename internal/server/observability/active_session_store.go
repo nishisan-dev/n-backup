@@ -54,7 +54,7 @@ func newActiveSessionRing(capacity int) *activeSessionRing {
 	return &activeSessionRing{buf: make([]ActiveSessionSnapshotEntry, capacity), cap: capacity}
 }
 
-func (r *activeSessionRing) Push(e ActiveSessionSnapshotEntry) {
+func (r *activeSessionRing) Push(e ActiveSessionSnapshotEntry) ActiveSessionSnapshotEntry {
 	if e.Timestamp == "" {
 		e.Timestamp = time.Now().Format(time.RFC3339)
 	}
@@ -65,6 +65,7 @@ func (r *activeSessionRing) Push(e ActiveSessionSnapshotEntry) {
 		r.len++
 	}
 	r.mu.Unlock()
+	return e
 }
 
 func (r *activeSessionRing) Recent(limit int) []ActiveSessionSnapshotEntry {
@@ -166,12 +167,7 @@ func (s *ActiveSessionStore) PushSnapshot(summary SessionSummary, ts time.Time) 
 }
 
 func (s *ActiveSessionStore) push(e ActiveSessionSnapshotEntry) {
-	s.ring.Push(e)
-	recent := s.ring.Recent(1)
-	if len(recent) == 0 {
-		return
-	}
-	filled := recent[0]
+	filled := s.ring.Push(e)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()

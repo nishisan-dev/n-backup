@@ -103,9 +103,9 @@ func TestControlChannel_StopIsIdempotent(t *testing.T) {
 	}
 }
 
-// TestControlChannel_RotateACKSentWhenOnRotatePanics verifica que o ACK é
-// enviado mesmo quando o callback onRotate entra em panic.
-func TestControlChannel_RotateACKSentWhenOnRotatePanics(t *testing.T) {
+// TestControlChannel_RotateACKSentAfterSessionDrain verifica que o ACK inclui
+// a sessão e só é enviado depois que o callback de drain retorna.
+func TestControlChannel_RotateACKSentAfterSessionDrain(t *testing.T) {
 	clientConn, serverConn := net.Pipe()
 	defer serverConn.Close()
 
@@ -123,9 +123,14 @@ func TestControlChannel_RotateACKSentWhenOnRotatePanics(t *testing.T) {
 	cc.state.Store(StateConnected)
 	cc.serverLoad.Store(float32(0))
 	cc.diskFree.Store(uint32(0))
-	cc.SetOnRotate(func(streamIndex uint8) {
-		panic("boom")
-	})
+	sessionID := "session-control-test"
+	if err := cc.RegisterSession(sessionID, ControlSessionHandlers{
+		OnRotate: func(streamIndex uint8) (func(), error) {
+			return func() {}, nil
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
 
 	cc.connMu.Lock()
 	cc.conn = clientConn
@@ -139,7 +144,7 @@ func TestControlChannel_RotateACKSentWhenOnRotatePanics(t *testing.T) {
 	}()
 
 	streamIdx := uint8(7)
-	if err := protocol.WriteControlRotate(serverConn, streamIdx); err != nil {
+	if err := protocol.WriteControlRotate(serverConn, sessionID, streamIdx); err != nil {
 		t.Fatalf("WriteControlRotate failed: %v", err)
 	}
 
@@ -152,11 +157,11 @@ func TestControlChannel_RotateACKSentWhenOnRotatePanics(t *testing.T) {
 		t.Fatalf("expected CRAK magic, got %q", string(magic[:]))
 	}
 
-	gotIdx, err := protocol.ReadControlRotateACKPayload(serverConn)
+	gotSessionID, gotIdx, err := protocol.ReadControlRotateACKPayload(serverConn)
 	if err != nil {
 		t.Fatalf("reading ACK payload: %v", err)
 	}
-	if gotIdx != streamIdx {
+	if gotSessionID != sessionID || gotIdx != streamIdx {
 		t.Fatalf("ACK stream index: want %d, got %d", streamIdx, gotIdx)
 	}
 

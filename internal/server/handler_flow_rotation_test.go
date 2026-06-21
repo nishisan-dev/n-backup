@@ -51,6 +51,7 @@ func newFlowRotationTestHandler() (*Handler, *sync.Map) {
 
 func newParallelSessionForFlowTest() *ParallelSession {
 	ps := &ParallelSession{
+		SessionID: "flow-test-session",
 		AgentName: "agent-test",
 		Done:      make(chan struct{}),
 		Slots:     PreallocateSlots(4), // 4 slots para os testes
