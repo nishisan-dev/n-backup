@@ -45,6 +45,11 @@ const drainSlotMaxRetries = 3
 // drainSlotBaseBackoff é o intervalo base para backoff exponencial no retry de drainSlot.
 const drainSlotBaseBackoff = 100 * time.Millisecond
 
+// drainSlotMaxBackoff limita o sleep por tentativa no drainSlot. Como o drainer é
+// único e compartilhado, um backoff longo numa sessão com I/O lento bloquearia a
+// drenagem de todas as outras sessões (head-of-line blocking).
+const drainSlotMaxBackoff = 100 * time.Millisecond
+
 // chunkSlot representa um chunk em trânsito no buffer de memória.
 type chunkSlot struct {
 	globalSeq uint32
@@ -345,7 +350,11 @@ func (cb *ChunkBuffer) drainSlot(slot chunkSlot) {
 			"attempt", attempt+1,
 			"error", err,
 		)
-		time.Sleep(drainSlotBaseBackoff * time.Duration(1<<attempt))
+		backoff := drainSlotBaseBackoff * time.Duration(1<<attempt)
+		if backoff > drainSlotMaxBackoff {
+			backoff = drainSlotMaxBackoff
+		}
+		time.Sleep(backoff)
 		// Sessão pode ter sido abortada durante o backoff — não insiste.
 		if _, aborted := cb.abortedSessions.Load(slot.assembler); aborted {
 			cb.releaseSlotBytes(slot)
@@ -501,6 +510,7 @@ func (cb *ChunkBuffer) Flush(assembler *ChunkAssembler) error {
 
 	start := time.Now()
 	prevRemaining := counter.Load()
+	prevTotalDrained := cb.totalDrained.Load()
 	stallCheckAt := time.Now().Add(chunkBufferStallInterval)
 
 	for {
@@ -517,20 +527,28 @@ func (cb *ChunkBuffer) Flush(assembler *ChunkAssembler) error {
 				chunkBufferMaxFlushTimeout, remaining, elapsed.Round(time.Second))
 		}
 
-		// Stall detection: verifica progresso a cada intervalo.
+		// Stall detection: verifica progresso a cada intervalo. Só declara stall se
+		// NEM esta sessão progrediu NEM o drainer global drenou qualquer chunk no
+		// intervalo. O drainer é único e compartilhado: se ele está ocupado drenando
+		// OUTRA sessão (totalDrained avançou), esta apenas aguarda sua vez — não é um
+		// stall real. Isso elimina o falso-positivo em que o backoff de uma sessão
+		// lenta abortava o Flush de uma sessão saudável.
 		if time.Now().After(stallCheckAt) {
-			if remaining >= prevRemaining {
-				// Zero progresso no intervalo — I/O travado.
-				return fmt.Errorf("chunk buffer flush stalled: no progress in %s (%d bytes remaining)",
+			totalDrained := cb.totalDrained.Load()
+			drainerIdle := totalDrained == prevTotalDrained
+			if remaining >= prevRemaining && drainerIdle {
+				return fmt.Errorf("chunk buffer flush stalled: no progress in %s (%d bytes remaining, drainer idle)",
 					chunkBufferStallInterval, remaining)
 			}
-			// Progresso detectado — reporta e reseta checkpoint.
-			cb.logger.Info("flush in progress",
-				"bytes_remaining", remaining,
-				"bytes_drained_interval", prevRemaining-remaining,
-				"elapsed", elapsed.Round(time.Second),
-			)
+			if remaining < prevRemaining {
+				cb.logger.Info("flush in progress",
+					"bytes_remaining", remaining,
+					"bytes_drained_interval", prevRemaining-remaining,
+					"elapsed", elapsed.Round(time.Second),
+				)
+			}
 			prevRemaining = remaining
+			prevTotalDrained = totalDrained
 			stallCheckAt = time.Now().Add(chunkBufferStallInterval)
 		}
 

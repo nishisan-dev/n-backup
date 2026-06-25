@@ -56,6 +56,58 @@ func TestChunkBuffer_DrainDiscardsClosedAssembler(t *testing.T) {
 	}
 }
 
+// TestChunkBuffer_FlushNotStalledWhenDrainerBusy garante que o Flush de uma sessão
+// não aborta por falso stall enquanto o drainer global progride (drenando outra
+// sessão) — o bug de fairness do drainer compartilhado.
+func TestChunkBuffer_FlushNotStalledWhenDrainerBusy(t *testing.T) {
+	old := chunkBufferStallInterval
+	chunkBufferStallInterval = 20 * time.Millisecond
+	defer func() { chunkBufferStallInterval = old }()
+
+	cb := NewChunkBuffer(newBufConfig(64*1024*1024, 0.0), newBufTestLogger())
+	asm := newBufAssembler(t, "flush-busy")
+	cb.getSessionCounter(asm).Add(1000) // bytes presos aguardando o drainer
+
+	stop := make(chan struct{})
+	go func() { // simula o drainer drenando OUTRA sessão
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				cb.totalDrained.Add(1)
+			}
+		}
+	}()
+	go func() { // após algumas janelas, libera esta sessão
+		time.Sleep(80 * time.Millisecond)
+		cb.getSessionCounter(asm).Add(-1000)
+		close(stop)
+	}()
+
+	if err := cb.Flush(asm); err != nil {
+		t.Fatalf("Flush não deveria abortar enquanto o drainer global progride: %v", err)
+	}
+}
+
+// TestChunkBuffer_FlushStalledWhenDrainerIdle garante que o Flush ainda aborta
+// quando nem a sessão nem o drainer global progridem (I/O realmente travado).
+func TestChunkBuffer_FlushStalledWhenDrainerIdle(t *testing.T) {
+	old := chunkBufferStallInterval
+	chunkBufferStallInterval = 20 * time.Millisecond
+	defer func() { chunkBufferStallInterval = old }()
+
+	cb := NewChunkBuffer(newBufConfig(64*1024*1024, 0.0), newBufTestLogger())
+	asm := newBufAssembler(t, "flush-idle")
+	cb.getSessionCounter(asm).Add(1000) // remaining preso, drainer ocioso
+
+	if err := cb.Flush(asm); err == nil {
+		t.Fatal("Flush deveria abortar quando nem a sessão nem o drainer progridem")
+	}
+}
+
 // TestChunkBuffer_ForgetSessionClearsMaps garante que ForgetSession remove a
 // sessão dos três sync.Map (evita crescimento ilimitado ao longo da vida do server).
 func TestChunkBuffer_ForgetSessionClearsMaps(t *testing.T) {
