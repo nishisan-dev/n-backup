@@ -77,6 +77,26 @@ func TestReadLineLimited_Truncated_EOF(t *testing.T) {
 	}
 }
 
+// TestReadResume_VersionGate garante que ReadResume rejeita apenas versões mais
+// antigas e aceita versões >= ProtocolVersion (forward-compat consistente com o
+// handshake single-stream), em vez do exact-match que rejeitava clients mais novos.
+func TestReadResume_VersionGate(t *testing.T) {
+	if ProtocolVersion == 0 {
+		t.Skip("ProtocolVersion is 0")
+	}
+	// Versão estritamente mais antiga → rejeitada.
+	older := bytes.NewBuffer([]byte{ProtocolVersion - 1})
+	if _, err := ReadResume(older); !errors.Is(err, ErrInvalidVersion) {
+		t.Fatalf("older version should be rejected with ErrInvalidVersion, got %v", err)
+	}
+	// Versão mais nova → passa a checagem de versão (falha depois por corpo
+	// truncado, mas NÃO com ErrInvalidVersion).
+	newer := bytes.NewBuffer([]byte{ProtocolVersion + 1})
+	if _, err := ReadResume(newer); errors.Is(err, ErrInvalidVersion) {
+		t.Fatal("newer version should pass the version gate, got ErrInvalidVersion")
+	}
+}
+
 // --- ReadResume integration tests ---
 
 func TestReadResume_Oversized_SessionID(t *testing.T) {
