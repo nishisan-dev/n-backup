@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -358,6 +359,42 @@ func TestDispatcher_WaitAllSendersContext(t *testing.T) {
 	}
 	if err != context.DeadlineExceeded {
 		t.Errorf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
+// TestDispatcher_DeactivateStreamConcurrent verifica que chamadas concorrentes a
+// DeactivateStream (sender + autoscaler) decrementam activeCount no máximo uma vez
+// (CAS), nunca produzindo contagem negativa pelo check-then-act anterior.
+func TestDispatcher_DeactivateStreamConcurrent(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	conn := &mockConn{}
+	d := NewDispatcher(DispatcherConfig{
+		MaxStreams:  1,
+		BufferSize:  1024 * 1024,
+		ChunkSize:   256,
+		SessionID:   "test-deactivate",
+		ServerAddr:  "localhost:9847",
+		AgentName:   "test-agent",
+		StorageName: "test-storage",
+		Logger:      logger,
+	})
+	activateStreamManually(d, 0, conn)
+	if got := d.ActiveStreams(); got != 1 {
+		t.Fatalf("expected 1 active stream, got %d", got)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.DeactivateStream(0)
+		}()
+	}
+	wg.Wait()
+
+	if got := d.ActiveStreams(); got != 0 {
+		t.Fatalf("expected activeCount 0 after concurrent deactivate, got %d", got)
 	}
 }
 

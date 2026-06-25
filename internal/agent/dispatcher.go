@@ -1020,9 +1020,23 @@ func (d *Dispatcher) ActivateStream(streamIdx int) error {
 	if stream.dead.Load() {
 		return fmt.Errorf("stream %d is permanently dead", streamIdx)
 	}
-	if stream.active.Load() {
+
+	// Reserva a ativação atomicamente: se outro caller já ativou (ou está
+	// ativando) este stream, retorna sem duplicar conexão nem contador. O par
+	// CAS+AddInt32 evita o double-increment do check-then-act anterior.
+	if !stream.active.CompareAndSwap(false, true) {
 		return nil // já ativo
 	}
+	atomic.AddInt32(&d.activeCount, 1)
+
+	// Reverte a reserva em qualquer falha antes de iniciar o sender.
+	activated := false
+	defer func() {
+		if !activated {
+			stream.active.Store(false)
+			atomic.AddInt32(&d.activeCount, -1)
+		}
+	}()
 
 	// Conecta ao server
 	dialer := &net.Dialer{Timeout: 30 * time.Second}
@@ -1070,13 +1084,13 @@ func (d *Dispatcher) ActivateStream(streamIdx int) error {
 	stream.conn = tlsConn
 	stream.connMu.Unlock()
 
-	stream.active.Store(true)
-	atomic.AddInt32(&d.activeCount, 1)
-
 	// Inicializa a janela de SACK timeout no instante da ativação, para que um
 	// stream que nunca recebe um SACK (conexão morta desde o início) ainda seja
 	// detectado pelo sender (HasUnackedData + lastSACKAt).
 	stream.lastSACKAt.Store(time.Now().UnixNano())
+
+	// Ativação concluída — não reverter a reserva.
+	activated = true
 
 	// Inicia sender com retry e ACK reader
 	d.startSenderWithRetry(streamIdx)
@@ -1094,11 +1108,12 @@ func (d *Dispatcher) DeactivateStream(streamIdx int) {
 	}
 
 	stream := d.streams[streamIdx]
-	if !stream.active.Load() {
+	// CAS garante que apenas o caller que efetivamente desativa decrementa o
+	// contador — dois callers concorrentes (sender + autoscaler) não podem mais
+	// causar double-decrement de activeCount.
+	if !stream.active.CompareAndSwap(true, false) {
 		return
 	}
-
-	stream.active.Store(false)
 	atomic.AddInt32(&d.activeCount, -1)
 	d.logger.Info("parallel stream deactivated", "stream", streamIdx)
 	d.notifyStreamChange()
