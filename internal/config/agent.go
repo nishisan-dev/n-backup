@@ -6,6 +6,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -304,17 +305,8 @@ func (c *AgentConfig) validate() error {
 		c.Logging.Format = "json"
 	}
 
-	// Resume defaults
-	if c.Resume.BufferSize == "" {
-		c.Resume.BufferSize = "256mb"
-	}
-	parsed, err := ParseByteSize(c.Resume.BufferSize)
-	if err != nil {
-		return fmt.Errorf("resume.buffer_size: %w", err)
-	}
-	c.Resume.BufferSizeRaw = parsed
-
-	// Chunk size defaults
+	// Chunk size defaults — parseado ANTES de buffer_size para validar a relação
+	// buffer_size >= chunk_size.
 	if c.Resume.ChunkSize == "" {
 		c.Resume.ChunkSize = "1mb"
 	}
@@ -329,6 +321,24 @@ func (c *AgentConfig) validate() error {
 		return fmt.Errorf("resume.chunk_size must be at most 16mb, got %s", c.Resume.ChunkSize)
 	}
 	c.Resume.ChunkSizeRaw = chunkParsed
+
+	// Resume buffer defaults
+	if c.Resume.BufferSize == "" {
+		c.Resume.BufferSize = "256mb"
+	}
+	parsed, err := ParseByteSize(c.Resume.BufferSize)
+	if err != nil {
+		return fmt.Errorf("resume.buffer_size: %w", err)
+	}
+	// buffer_size deve ser positivo e comportar ao menos um chunk: NewRingBuffer(0)
+	// causaria divisão por zero no primeiro write (offset % size), crashando o agent.
+	if parsed <= 0 {
+		return fmt.Errorf("resume.buffer_size must be > 0, got %s", c.Resume.BufferSize)
+	}
+	if parsed < chunkParsed {
+		return fmt.Errorf("resume.buffer_size (%s) must be >= resume.chunk_size (%s)", c.Resume.BufferSize, c.Resume.ChunkSize)
+	}
+	c.Resume.BufferSizeRaw = parsed
 
 	// Control channel defaults
 	cc := &c.Daemon.ControlChannel
@@ -382,6 +392,14 @@ func ParseByteSize(s string) (int64, error) {
 			if err != nil {
 				return 0, fmt.Errorf("invalid number %q: %w", numStr, err)
 			}
+			if num < 0 {
+				return 0, fmt.Errorf("size must be non-negative: %q", s)
+			}
+			// Detecta overflow da multiplicação antes que ela ocorra (num*m
+			// poderia envolver e produzir um valor negativo/absurdo aceito com err=nil).
+			if num != 0 && num > math.MaxInt64/sfx.m {
+				return 0, fmt.Errorf("size overflow: %q", s)
+			}
 			return num * sfx.m, nil
 		}
 	}
@@ -390,6 +408,9 @@ func ParseByteSize(s string) (int64, error) {
 	num, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("unknown size format %q", s)
+	}
+	if num < 0 {
+		return 0, fmt.Errorf("size must be non-negative: %q", s)
 	}
 	return num, nil
 }

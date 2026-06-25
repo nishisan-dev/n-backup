@@ -755,6 +755,118 @@ backups:
 	}
 }
 
+func TestParseByteSize(t *testing.T) {
+	tests := []struct {
+		in      string
+		want    int64
+		wantErr bool
+	}{
+		{"256mb", 256 * 1024 * 1024, false},
+		{"1gb", 1024 * 1024 * 1024, false},
+		{"64kb", 64 * 1024, false},
+		{"1024", 1024, false},
+		{"0", 0, false},
+		{"", 0, true},
+		{"abc", 0, true},
+		{"-1mb", 0, true},          // negativo rejeitado
+		{"-5", 0, true},            // negativo puro rejeitado
+		{"99999999999gb", 0, true}, // overflow da multiplicação rejeitado
+		{"9223372036854775807b", 9223372036854775807, false}, // MaxInt64 em bytes ok
+	}
+	for _, tt := range tests {
+		got, err := ParseByteSize(tt.in)
+		if tt.wantErr {
+			if err == nil {
+				t.Errorf("ParseByteSize(%q): expected error, got %d", tt.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("ParseByteSize(%q): unexpected error: %v", tt.in, err)
+			continue
+		}
+		if got != tt.want {
+			t.Errorf("ParseByteSize(%q) = %d, want %d", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestLoadAgentConfig_BufferSizeZeroRejected(t *testing.T) {
+	content := `
+agent:
+  name: "test-agent"
+server:
+  address: "localhost:9847"
+tls:
+  ca_cert: /tmp/ca.pem
+  client_cert: /tmp/client.pem
+  client_key: /tmp/client-key.pem
+resume:
+  buffer_size: "0"
+backups:
+  - name: "test"
+    storage: "default"
+    schedule: "0 2 * * *"
+    sources:
+      - path: /tmp
+`
+	cfgPath := writeTempConfig(t, content)
+	if _, err := LoadAgentConfig(cfgPath); err == nil {
+		t.Fatal("expected error for resume.buffer_size = 0 (RingBuffer(0) panics)")
+	}
+}
+
+func TestLoadAgentConfig_BufferSizeBelowChunkRejected(t *testing.T) {
+	content := `
+agent:
+  name: "test-agent"
+server:
+  address: "localhost:9847"
+tls:
+  ca_cert: /tmp/ca.pem
+  client_cert: /tmp/client.pem
+  client_key: /tmp/client-key.pem
+resume:
+  buffer_size: "64kb"
+  chunk_size: "1mb"
+backups:
+  - name: "test"
+    storage: "default"
+    schedule: "0 2 * * *"
+    sources:
+      - path: /tmp
+`
+	cfgPath := writeTempConfig(t, content)
+	if _, err := LoadAgentConfig(cfgPath); err == nil {
+		t.Fatal("expected error for resume.buffer_size < resume.chunk_size")
+	}
+}
+
+func TestLoadAgentConfig_BufferSizeOverflowRejected(t *testing.T) {
+	content := `
+agent:
+  name: "test-agent"
+server:
+  address: "localhost:9847"
+tls:
+  ca_cert: /tmp/ca.pem
+  client_cert: /tmp/client.pem
+  client_key: /tmp/client-key.pem
+resume:
+  buffer_size: "99999999999gb"
+backups:
+  - name: "test"
+    storage: "default"
+    schedule: "0 2 * * *"
+    sources:
+      - path: /tmp
+`
+	cfgPath := writeTempConfig(t, content)
+	if _, err := LoadAgentConfig(cfgPath); err == nil {
+		t.Fatal("expected error for resume.buffer_size overflow")
+	}
+}
+
 func TestLoadAgentConfig_ControlChannelKeepaliveTooLow(t *testing.T) {
 	content := `
 agent:
