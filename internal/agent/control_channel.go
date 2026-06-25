@@ -198,6 +198,30 @@ func (cc *ControlChannel) SendRotateACK(sessionID string, streamIndex uint8) err
 	return err
 }
 
+// sendRotateACKConn envia ControlRotateACK numa conexão ESPECÍFICA (a que recebeu
+// o ControlRotate). Se a conexão de controle foi substituída por uma reconexão
+// nesse meio-tempo, faz no-op em vez de enviar o ACK na conexão errada.
+func (cc *ControlChannel) sendRotateACKConn(conn net.Conn, sessionID string, streamIndex uint8) error {
+	cc.connMu.Lock()
+	current := cc.conn
+	cc.connMu.Unlock()
+	if conn == nil || current != conn {
+		cc.logger.Warn("control connection replaced, dropping RotateACK",
+			"session", sessionID, "stream", streamIndex)
+		return fmt.Errorf("control connection replaced; RotateACK not sent")
+	}
+
+	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
+	err := protocol.WriteControlRotateACK(conn, sessionID, streamIndex)
+	cc.writeMu.Unlock()
+
+	if err != nil {
+		cc.logger.Warn("failed to send ControlRotateACK", "error", err, "stream", streamIndex)
+	}
+	return err
+}
+
 // SendIngestionDone envia ControlIngestionDone ao server pelo canal de controle.
 // Sinaliza que o agent terminou de enviar todos os chunks com sucesso.
 // Retorna erro se o control channel estiver desconectado.
@@ -480,7 +504,11 @@ func (cc *ControlChannel) pingLoop() {
 	ccCfg := cc.cfg.Daemon.ControlChannel
 
 	// Canal para sinalizar que o reader ou writer terminou
-	done := make(chan struct{})
+	// Buffered(1): o reader sinaliza sua saída com um envio não-bloqueante; sem o
+	// buffer, se o writer não estivesse parado no select naquele instante, o sinal
+	// era perdido e a morte do reader só era detectada no próximo keepalive (ou
+	// nunca). Com buffer, o writer sempre observa a saída do reader.
+	done := make(chan struct{}, 1)
 
 	// --- Frame Reader goroutine ---
 	// Lê qualquer frame do server (PONG, ControlRotate) e despacha.
@@ -561,7 +589,10 @@ func (cc *ControlChannel) pingLoop() {
 
 				// Executa em goroutine para não bloquear o reader. O ACK só é
 				// enviado depois que a sessão confirmou a drenagem do frame atual.
-				go func(sid string, idx uint8) {
+				// Captura a conexão do rotate para enviar o ACK NELA — não numa
+				// conexão reconectada diferente (sendRotateACKConn faz no-op se a
+				// conexão foi substituída).
+				go func(rotateConn net.Conn, sid string, idx uint8) {
 					defer func() {
 						if r := recover(); r != nil {
 							cc.logger.Error("control channel: onRotate panic recovered",
@@ -587,11 +618,11 @@ func (cc *ControlChannel) pingLoop() {
 					if release != nil {
 						defer release()
 					}
-					if err := cc.SendRotateACK(sid, idx); err != nil {
+					if err := cc.sendRotateACKConn(rotateConn, sid, idx); err != nil {
 						return
 					}
 					cc.logger.Info("control channel: sent ControlRotateACK", "session", sid, "stream", idx)
-				}(sessionID, streamIdx)
+				}(conn, sessionID, streamIdx)
 
 			case protocol.MagicControlAssemblyProgress:
 				// Server enviou progresso da montagem do arquivo final

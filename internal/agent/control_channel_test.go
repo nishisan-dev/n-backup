@@ -46,6 +46,50 @@ func (c *deadlineRecorderConn) SetWriteDeadline(t time.Time) error {
 	return nil
 }
 
+// TestControlChannel_SendRotateACKConn_DropsOnReplacedConn garante que o ACK de
+// rotate é enviado na conexão que recebeu o ControlRotate e descartado se a
+// conexão de controle foi substituída por uma reconexão.
+func TestControlChannel_SendRotateACKConn_DropsOnReplacedConn(t *testing.T) {
+	rec := &deadlineRecorderConn{}
+	other := &deadlineRecorderConn{}
+	cc := &ControlChannel{
+		cfg: &config.AgentConfig{
+			Daemon: config.DaemonInfo{
+				ControlChannel: config.ControlChannelConfig{KeepaliveInterval: time.Second},
+			},
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		stopCh: make(chan struct{}),
+	}
+	cc.connMu.Lock()
+	cc.conn = rec
+	cc.connMu.Unlock()
+
+	if err := cc.sendRotateACKConn(rec, "sess", 0); err != nil {
+		t.Fatalf("expected ACK on current conn, got %v", err)
+	}
+	rec.mu.Lock()
+	wrote := rec.writeCalled
+	rec.mu.Unlock()
+	if !wrote {
+		t.Error("expected write on the current conn")
+	}
+
+	// Simula reconexão: conn substituída. O ACK na conn antiga deve ser dropado.
+	cc.connMu.Lock()
+	cc.conn = other
+	cc.connMu.Unlock()
+	if err := cc.sendRotateACKConn(rec, "sess", 0); err == nil {
+		t.Error("expected RotateACK to be dropped when conn was replaced")
+	}
+	other.mu.Lock()
+	otherWrote := other.writeCalled
+	other.mu.Unlock()
+	if otherWrote {
+		t.Error("must not write the ACK to the replaced connection")
+	}
+}
+
 // TestControlChannel_SendAppliesWriteDeadline garante que os writes do canal de
 // controle aplicam um deadline (KeepaliveInterval + 5s). Sem ele, um write numa
 // conexão half-open bloquearia indefinidamente, travando o pingLoop e o reconnect.
