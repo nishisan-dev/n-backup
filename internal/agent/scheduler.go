@@ -29,6 +29,7 @@ type BackupJobResult struct {
 // BackupJob representa um job de backup com guard de execução.
 type BackupJob struct {
 	Entry      config.BackupEntry
+	EntryID    cron.EntryID // id do cron job (para casar com cron.Entries(), que é ordenado por próxima ativação)
 	mu         sync.Mutex
 	running    bool
 	LastResult *BackupJobResult
@@ -64,11 +65,13 @@ func NewScheduler(cfg *config.AgentConfig, logger *slog.Logger, runFn func(ctx c
 		// Captura variáveis para closure
 		jobRef := job
 		entryRef := entry
-		if _, err := c.AddFunc(entry.Schedule, func() {
+		entryID, err := c.AddFunc(entry.Schedule, func() {
 			s.executeJob(jobRef, entryRef, runFn)
-		}); err != nil {
+		})
+		if err != nil {
 			return nil, fmt.Errorf("adding cron job for backup %q: %w", entry.Name, err)
 		}
+		job.EntryID = entryID
 
 		logger.Info("registered backup job",
 			"backup", entry.Name,
@@ -104,6 +107,18 @@ func (s *Scheduler) Stop(ctx context.Context) {
 // Jobs retorna os jobs registrados (para StatsReporter).
 func (s *Scheduler) Jobs() []*BackupJob {
 	return s.jobs
+}
+
+// jobNameForEntry retorna o nome do backup associado ao cron EntryID, ou "" se não
+// encontrado. cron.Entries() é ordenado por próxima ativação (não por ordem de
+// registro), então indexar s.jobs pela posição do entry estava errado.
+func (s *Scheduler) jobNameForEntry(id cron.EntryID) string {
+	for _, j := range s.jobs {
+		if j.EntryID == id {
+			return j.Entry.Name
+		}
+	}
+	return ""
 }
 
 func (s *Scheduler) executeJob(job *BackupJob, entry config.BackupEntry, runFn func(ctx context.Context, cfg *config.AgentConfig, entry config.BackupEntry, logger *slog.Logger, job *BackupJob) error) {
@@ -163,20 +178,33 @@ func (s *Scheduler) executeJob(job *BackupJob, entry config.BackupEntry, runFn f
 	atomic.StoreInt32(&job.MaxStreams, 0)
 
 	job.mu.Lock()
+	// Preserva métricas registradas DURANTE a execução (HandshakeRTT é setado por
+	// RunBackup, e bytes/objects podem ser registrados ali). Antes, reescrever
+	// LastResult do zero descartava o HandshakeRTT.
+	var (
+		handshakeRTT     time.Duration
+		bytesTransferred int64
+		objectsCount     int64
+	)
+	if job.LastResult != nil {
+		handshakeRTT = job.LastResult.HandshakeRTT
+		bytesTransferred = job.LastResult.BytesTransferred
+		objectsCount = job.LastResult.ObjectsCount
+	}
+	status := "completed"
 	if err != nil {
+		status = "failed"
 		entryLogger.Error("backup failed", "error", err, "duration", duration)
-		job.LastResult = &BackupJobResult{
-			Status:          "failed",
-			DurationSeconds: duration.Seconds(),
-			Timestamp:       time.Now(),
-		}
 	} else {
 		entryLogger.Info("backup completed", "duration", duration)
-		job.LastResult = &BackupJobResult{
-			Status:          "completed",
-			DurationSeconds: duration.Seconds(),
-			Timestamp:       time.Now(),
-		}
+	}
+	job.LastResult = &BackupJobResult{
+		Status:           status,
+		DurationSeconds:  duration.Seconds(),
+		BytesTransferred: bytesTransferred,
+		ObjectsCount:     objectsCount,
+		Timestamp:        time.Now(),
+		HandshakeRTT:     handshakeRTT,
 	}
 	job.mu.Unlock()
 }
