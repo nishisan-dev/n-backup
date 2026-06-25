@@ -249,8 +249,8 @@ func runSingleStreamAttempt(
 	logger *slog.Logger,
 ) (ssAttemptResult, error) {
 	senderErr := make(chan error, 1)
-	senderDone := make(chan struct{})    // fechado quando o sender encerra (join)
-	ackErr := make(chan error, 1)        // erro/desfecho do ack reader
+	senderDone := make(chan struct{})      // fechado quando o sender encerra (join)
+	ackErr := make(chan error, 1)          // erro/desfecho do ack reader
 	ackReaderExited := make(chan struct{}) // fechado quando o ack reader encerra (join)
 	ackStop := make(chan struct{})
 	var ackStopOnce sync.Once
