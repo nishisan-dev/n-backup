@@ -142,6 +142,16 @@ func (ps *ParallelSession) resetControlLost() {
 	ps.controlLostOnce = sync.Once{}
 }
 
+// controlLostChan retorna o channel ControlLost sob controlLostMu. Os selects que
+// aguardam o sinal devem capturar o canal por este getter ANTES do select, pois
+// resetControlLost reatribui o campo concorrentemente — ler o campo direto dentro
+// do select é uma data race (e pode aguardar um canal já trocado).
+func (ps *ParallelSession) controlLostChan() <-chan struct{} {
+	ps.controlLostMu.Lock()
+	defer ps.controlLostMu.Unlock()
+	return ps.ControlLost
+}
+
 // abort marca a sessão como abortada, fecha o channel Aborted e cancela todos os slots.
 func (ps *ParallelSession) abort(err error) {
 	if err != nil {
@@ -285,10 +295,12 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 
 	// Espera sinal explícito do agent (ControlIngestionDone) ou timeout.
 	// StreamWg.Wait() só garante cleanup das goroutines após o sinal.
+	// Captura o canal sob mutex antes do select (resetControlLost pode trocá-lo).
+	controlLost := pSession.controlLostChan()
 	select {
 	case <-pSession.IngestionDone:
 		logger.Info("agent confirmed ingestion complete")
-	case <-pSession.ControlLost:
+	case <-controlLost:
 		// Control channel caiu — aguarda reconexão por grace period antes de abortar.
 		gracePeriod := h.cfg.ControlLostGracePeriod
 		logger.Warn("control channel lost during active session, waiting for reconnection",
