@@ -361,6 +361,58 @@ func TestDispatcher_WaitAllSendersContext(t *testing.T) {
 	}
 }
 
+// TestDispatcher_SACKTimedOut valida o detector de conexão morta por SACK timeout.
+// Antes do fix, o sender resetava lastSACKAt a cada envio, tornando o detector
+// código morto (elapsed≈0). Agora a janela só é movida ao receber SACK / reconectar,
+// e o timeout só arma com dados não confirmados.
+func TestDispatcher_SACKTimedOut(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := NewDispatcher(DispatcherConfig{
+		MaxStreams:    1,
+		BufferSize:    1024 * 1024,
+		ChunkSize:     256,
+		SessionID:     "test-sack-timeout",
+		ServerAddr:    "localhost:9847",
+		AgentName:     "test-agent",
+		StorageName:   "test-storage",
+		Logger:        logger,
+		SACKTimeoutFn: func() time.Duration { return time.Second },
+	})
+	stream := d.streams[0]
+
+	// Sem dados não confirmados → nunca dá timeout (evita falso-positivo no startup).
+	stream.lastSACKAt.Store(time.Now().Add(-time.Hour).UnixNano())
+	if d.sackTimedOut(stream) {
+		t.Fatal("no unacked data: should not time out")
+	}
+
+	// Escreve no ring buffer → há bytes não confirmados (Head>Tail).
+	if _, err := stream.rb.Write(make([]byte, 256)); err != nil {
+		t.Fatalf("rb.Write: %v", err)
+	}
+	if !stream.HasUnackedData() {
+		t.Fatal("expected unacked data after write")
+	}
+
+	// lastSACKAt zerado → guard impede falso-positivo.
+	stream.lastSACKAt.Store(0)
+	if d.sackTimedOut(stream) {
+		t.Fatal("lastSACKAt==0: should not time out")
+	}
+
+	// SACK recente → dentro da janela.
+	stream.lastSACKAt.Store(time.Now().UnixNano())
+	if d.sackTimedOut(stream) {
+		t.Fatal("recent SACK: should not time out")
+	}
+
+	// SACK antigo (além do timeout efetivo, piso 5s) → timeout dispara.
+	stream.lastSACKAt.Store(time.Now().Add(-10 * time.Second).UnixNano())
+	if !d.sackTimedOut(stream) {
+		t.Fatal("stale SACK with unacked data: should time out")
+	}
+}
+
 func TestSender_FinalDrainWaitsForOutstandingACK(t *testing.T) {
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	conn := &mockConn{}
