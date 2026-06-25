@@ -127,14 +127,28 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 	}
 	scanner := NewScanner(sources, entry.Exclude)
 
+	// O produtor roda em seu próprio contexto cancelável, derivado do contexto
+	// pai, para que possamos encerrá-lo deterministicamente ao retornar — evita
+	// vazamento da goroutine de Stream em caminhos de erro/timeout.
+	producerCtx, producerCancel := context.WithCancel(ctx)
+	defer producerCancel()
+
 	var producerResult *StreamResult
 	var producerErr error
 	producerDone := make(chan struct{})
 
 	go func() {
 		defer close(producerDone)
-		producerResult, producerErr = Stream(ctx, scanner, rb, progress, nil, compressionMode, entry.BandwidthLimitRaw)
+		producerResult, producerErr = Stream(producerCtx, scanner, rb, progress, nil, compressionMode, entry.BandwidthLimitRaw)
 		rb.Close() // sinaliza EOF para o sender
+	}()
+
+	// Garante o encerramento do produtor ao sair de RunBackup: cancela o
+	// contexto e fecha o ring buffer (desbloqueia um Write pendente), aguardando.
+	defer func() {
+		producerCancel()
+		rb.Close()
+		<-producerDone
 	}()
 
 	// Sender + ACK reader loop (com resume)
@@ -145,10 +159,10 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 		// Per-attempt timeout: cada retry tem o timeout integral (MaxBackupDuration).
 		// O context pai (ctx) pode ser cancelado externamente (ex: shutdown).
 		attemptCtx, attemptCancel := context.WithTimeout(ctx, MaxBackupDuration)
-		defer attemptCancel()
 
+		activeConn := conn
 		if attempt > 0 {
-			// Backoff exponencial
+			// Backoff exponencial antes da reconexão.
 			delay := resumeBackoff * time.Duration(1<<(attempt-1))
 			if delay > 30*time.Second {
 				delay = 30 * time.Second
@@ -157,6 +171,7 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 
 			select {
 			case <-attemptCtx.Done():
+				attemptCancel()
 				return attemptCtx.Err()
 			case <-time.After(delay):
 			}
@@ -167,13 +182,15 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 			sendMu.Unlock()
 
 			if currentOffset > 0 && !rb.Contains(currentOffset) {
+				attemptCancel()
 				return fmt.Errorf("resume failed: offset %d no longer in ring buffer (tail=%d), restart required", currentOffset, rb.Tail())
 			}
 
-			// Reconecta e resume
-			var resumeErr error
-			conn, currentOffset, resumeErr = resumeConnect(ctx, cfg, entry, sessionID, tlsCfg, logger)
+			// Reconecta e resume usando uma conexão local — nunca compartilhada com
+			// as goroutines de uma tentativa anterior.
+			reconnected, serverOffset, resumeErr := resumeConnect(ctx, cfg, entry, sessionID, tlsCfg, logger)
 			if resumeErr != nil {
+				attemptCancel()
 				logger.Warn("resume connect failed", "error", resumeErr)
 				if attempt >= maxResumeAttempts {
 					return fmt.Errorf("max resume attempts reached: %w", resumeErr)
@@ -183,169 +200,229 @@ func RunBackup(ctx context.Context, cfg *config.AgentConfig, entry config.Backup
 
 			// Avança o offset de envio para o lastOffset do server
 			sendMu.Lock()
-			sendOffset = currentOffset
+			sendOffset = serverOffset
 			sendMu.Unlock()
 
 			// Avança o tail do ring buffer
-			rb.Advance(currentOffset)
-			logger.Info("resume accepted", "server_offset", currentOffset)
+			rb.Advance(serverOffset)
+			logger.Info("resume accepted", "server_offset", serverOffset)
 			attempt = 0 // reset counter on successful resume
+
+			activeConn = reconnected
 		}
 
-		// Sender: lê do ring buffer e escreve na conn
-		senderErr := make(chan error, 1)
-		senderDone := make(chan struct{})
-
-		go func() {
-			defer close(senderDone)
-			buf := make([]byte, streamIOBufferSize)
-			for {
-				sendMu.Lock()
-				offset := sendOffset
-				sendMu.Unlock()
-
-				n, err := rb.ReadAt(offset, buf)
-				if err != nil {
-					if err == ErrBufferClosed {
-						senderErr <- nil
-						return
-					}
-					senderErr <- err
-					return
-				}
-
-				if _, err := conn.Write(buf[:n]); err != nil {
-					senderErr <- fmt.Errorf("writing to conn: %w", err)
-					return
-				}
-
-				sendMu.Lock()
-				sendOffset += int64(n)
-				sendMu.Unlock()
-			}
-		}()
-
-		// ACK reader: lê SACKs do server e avança o tail
-		ackDone := make(chan error, 1)
-		ackStop := make(chan struct{})
-
-		go func() {
-			for {
-				if netConn, ok := conn.(net.Conn); ok {
-					netConn.SetReadDeadline(time.Now().Add(singleStreamACKPollInterval))
-				}
-
-				sack, err := protocol.ReadSACK(conn)
-				if err != nil {
-					if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
-						select {
-						case <-ackStop:
-							ackDone <- nil
-							return
-						default:
-							continue
-						}
-					}
-
-					select {
-					case <-ackStop:
-						ackDone <- nil
-					default:
-						ackDone <- err
-					}
-					return
-				}
-
-				rb.Advance(int64(sack.Offset))
-				logger.Debug("SACK received", "offset", sack.Offset)
-			}
-		}()
-
-		// Espera sender terminar ou falhar
-		select {
-		case <-attemptCtx.Done():
-			conn.Close()
-			return attemptCtx.Err()
-
-		case err := <-senderErr:
-			if err != nil {
-				conn.Close()
-				logger.Warn("sender failed, will attempt resume", "error", err)
-				continue // tenta resume
-			}
-			// Sender terminou sem erro = produtor terminou e ring buffer fechou
-
-		case err := <-ackDone:
-			conn.Close()
-			if err != nil {
-				logger.Warn("ack reader failed, will attempt resume", "error", err)
-				continue
-			}
-			return fmt.Errorf("ack reader stopped unexpectedly before sender completion")
-		}
-
-		// Espera produtor terminar
-		<-producerDone
-		if producerErr != nil {
-			conn.Close()
-			return fmt.Errorf("pipeline error: %w", producerErr)
-		}
-
-		close(ackStop)
-		if err := <-ackDone; err != nil {
-			conn.Close()
-			logger.Warn("ack reader failed before trailer, will attempt resume", "error", err)
+		outcome, err := runSingleStreamAttempt(attemptCtx, activeConn, rb, &sendOffset, &sendMu, producerDone, &producerResult, &producerErr, logger)
+		attemptCancel()
+		if outcome == ssResume {
 			continue
 		}
-		conn.SetReadDeadline(time.Time{})
+		return err
+	}
+}
 
-		// Envia trailer (checksum + size)
-		logger.Info("data transfer complete",
-			"bytes", producerResult.Size,
-			"checksum", fmt.Sprintf("%x", producerResult.Checksum),
-		)
+// ssAttemptResult indica o desfecho de uma tentativa de envio single-stream.
+type ssAttemptResult int
 
-		trailerStart := time.Now()
-		conn.SetWriteDeadline(time.Now().Add(writeDeadline))
-		if err := protocol.WriteTrailer(conn, producerResult.Checksum, producerResult.Size); err != nil {
-			conn.Close()
-			return fmt.Errorf("writing trailer: %w", err)
+const (
+	// ssResume indica falha transitória — o chamador deve reconectar e retomar.
+	ssResume ssAttemptResult = iota
+	// ssComplete indica término definitivo (sucesso ou erro fatal retornado em err).
+	ssComplete
+)
+
+// runSingleStreamAttempt executa uma única tentativa do pipeline single-stream
+// sobre conn: dispara as goroutines de sender e ACK reader, aguarda o desfecho e
+// SEMPRE encerra (join) ambas as goroutines antes de retornar — nenhuma goroutine
+// sobrevive à tentativa. A conexão é passada por argumento (não capturada de uma
+// variável reatribuível), eliminando a race em que um sender obsoleto escreveria
+// na conexão da tentativa seguinte. rb.Interrupt() desbloqueia um sender parado em
+// ReadAt para que o join seja sempre possível.
+func runSingleStreamAttempt(
+	attemptCtx context.Context,
+	conn net.Conn,
+	rb *RingBuffer,
+	sendOffset *int64,
+	sendMu *sync.Mutex,
+	producerDone <-chan struct{},
+	producerResult **StreamResult,
+	producerErr *error,
+	logger *slog.Logger,
+) (ssAttemptResult, error) {
+	senderErr := make(chan error, 1)
+	senderDone := make(chan struct{})    // fechado quando o sender encerra (join)
+	ackErr := make(chan error, 1)        // erro/desfecho do ack reader
+	ackReaderExited := make(chan struct{}) // fechado quando o ack reader encerra (join)
+	ackStop := make(chan struct{})
+	var ackStopOnce sync.Once
+	stopAck := func() { ackStopOnce.Do(func() { close(ackStop) }) }
+
+	// Sender: lê do ring buffer e escreve na conn.
+	go func() {
+		defer close(senderDone)
+		buf := make([]byte, streamIOBufferSize)
+		for {
+			sendMu.Lock()
+			offset := *sendOffset
+			sendMu.Unlock()
+
+			n, err := rb.ReadAt(offset, buf)
+			if err != nil {
+				switch err {
+				case ErrBufferClosed:
+					senderErr <- nil
+				case ErrReadInterrupted:
+					// Teardown solicitado — encerra sem reportar erro.
+				default:
+					senderErr <- err
+				}
+				return
+			}
+
+			if _, err := conn.Write(buf[:n]); err != nil {
+				senderErr <- fmt.Errorf("writing to conn: %w", err)
+				return
+			}
+
+			sendMu.Lock()
+			*sendOffset += int64(n)
+			sendMu.Unlock()
 		}
-		closeWriter, ok := conn.(interface{ CloseWrite() error })
-		if !ok {
-			conn.Close()
-			return fmt.Errorf("single-stream connection does not support CloseWrite")
-		}
-		if err := closeWriter.CloseWrite(); err != nil {
-			conn.Close()
-			return fmt.Errorf("half-closing single-stream upload: %w", err)
-		}
+	}()
 
-		// Lê Final ACK diretamente da conn (o ACK reader lerá erro e terminará)
-		finalACK, err := protocol.ReadFinalACK(conn)
-		finalACKRTT := time.Since(trailerStart)
-		if err != nil {
-			conn.Close()
-			return fmt.Errorf("reading final ACK: %w", err)
+	// ACK reader: lê SACKs do server e avança o tail.
+	go func() {
+		defer close(ackReaderExited)
+		for {
+			conn.SetReadDeadline(time.Now().Add(singleStreamACKPollInterval))
+
+			sack, err := protocol.ReadSACK(conn)
+			if err != nil {
+				if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
+					select {
+					case <-ackStop:
+						ackErr <- nil
+						return
+					default:
+						continue
+					}
+				}
+
+				select {
+				case <-ackStop:
+					ackErr <- nil
+				default:
+					ackErr <- err
+				}
+				return
+			}
+
+			rb.Advance(int64(sack.Offset))
+			logger.Debug("SACK received", "offset", sack.Offset)
 		}
+	}()
 
-		logger.Info("final ACK received", "final_ack_rtt", finalACKRTT)
-
+	// teardownConn encerra a conexão e faz join de ambas as goroutines: conn.Close()
+	// desbloqueia conn.Write/ReadSACK e rb.Interrupt() desbloqueia um sender parado
+	// em ReadAt. Os canais de join são fechados (re-legíveis), evitando deadlock
+	// independentemente de senderErr/ackErr já terem sido consumidos.
+	teardownConn := func() {
 		conn.Close()
+		rb.Interrupt()
+		stopAck()
+		<-senderDone
+		<-ackReaderExited
+	}
 
-		switch finalACK.Status {
-		case protocol.FinalStatusOK:
-			logger.Info("backup completed successfully",
-				"bytes", producerResult.Size,
-			)
-			return nil
-		case protocol.FinalStatusChecksumMismatch:
-			return fmt.Errorf("server reported checksum mismatch")
-		case protocol.FinalStatusWriteError:
-			return fmt.Errorf("server reported write error")
-		default:
-			return fmt.Errorf("server returned unknown status: %d", finalACK.Status)
+	select {
+	case <-attemptCtx.Done():
+		teardownConn()
+		return ssComplete, attemptCtx.Err()
+
+	case err := <-senderErr:
+		if err != nil {
+			teardownConn()
+			logger.Warn("sender failed, will attempt resume", "error", err)
+			return ssResume, nil
 		}
+		// Sender terminou sem erro = produtor terminou e ring buffer fechou.
+		// Segue para o caminho de finalização (trailer + FinalACK) abaixo.
+
+	case err := <-ackErr:
+		// ACK reader terminou antes do sender (conn morta).
+		teardownConn()
+		if err != nil {
+			logger.Warn("ack reader failed, will attempt resume", "error", err)
+			return ssResume, nil
+		}
+		return ssComplete, fmt.Errorf("ack reader stopped unexpectedly before sender completion")
+	}
+
+	// --- Finalização: sender concluiu (rb fechado pelo produtor) ---
+	<-producerDone
+	if *producerErr != nil {
+		teardownConn()
+		return ssComplete, fmt.Errorf("pipeline error: %w", *producerErr)
+	}
+
+	// Para o ACK reader (sem fechar a conn, ainda necessária para o trailer) e
+	// aguarda seu encerramento no próximo deadline de leitura.
+	stopAck()
+	if err := <-ackErr; err != nil {
+		conn.Close()
+		<-senderDone
+		<-ackReaderExited
+		logger.Warn("ack reader failed before trailer, will attempt resume", "error", err)
+		return ssResume, nil
+	}
+	<-ackReaderExited // garante que o ack reader não lê mais da conn
+	<-senderDone      // sender já retornou (ErrBufferClosed); join por garantia
+	conn.SetReadDeadline(time.Time{})
+
+	result := *producerResult
+
+	// Envia trailer (checksum + size)
+	logger.Info("data transfer complete",
+		"bytes", result.Size,
+		"checksum", fmt.Sprintf("%x", result.Checksum),
+	)
+
+	trailerStart := time.Now()
+	conn.SetWriteDeadline(time.Now().Add(writeDeadline))
+	if err := protocol.WriteTrailer(conn, result.Checksum, result.Size); err != nil {
+		conn.Close()
+		return ssComplete, fmt.Errorf("writing trailer: %w", err)
+	}
+	closeWriter, ok := conn.(interface{ CloseWrite() error })
+	if !ok {
+		conn.Close()
+		return ssComplete, fmt.Errorf("single-stream connection does not support CloseWrite")
+	}
+	if err := closeWriter.CloseWrite(); err != nil {
+		conn.Close()
+		return ssComplete, fmt.Errorf("half-closing single-stream upload: %w", err)
+	}
+
+	// Lê Final ACK diretamente da conn.
+	finalACK, err := protocol.ReadFinalACK(conn)
+	finalACKRTT := time.Since(trailerStart)
+	if err != nil {
+		conn.Close()
+		return ssComplete, fmt.Errorf("reading final ACK: %w", err)
+	}
+
+	logger.Info("final ACK received", "final_ack_rtt", finalACKRTT)
+	conn.Close()
+
+	switch finalACK.Status {
+	case protocol.FinalStatusOK:
+		logger.Info("backup completed successfully", "bytes", result.Size)
+		return ssComplete, nil
+	case protocol.FinalStatusChecksumMismatch:
+		return ssComplete, fmt.Errorf("server reported checksum mismatch")
+	case protocol.FinalStatusWriteError:
+		return ssComplete, fmt.Errorf("server reported write error")
+	default:
+		return ssComplete, fmt.Errorf("server returned unknown status: %d", finalACK.Status)
 	}
 }
 
