@@ -968,16 +968,25 @@ func (d *Dispatcher) reconnectStream(streamIdx int, flags byte) (int64, error) {
 }
 
 // startACKReader inicia a goroutine que lê ChunkSACKs do server para um stream.
+// O reader é vinculado à conexão vigente NO MOMENTO da chamada (capturada uma
+// única vez). Numa reconexão, reconnectStream/ActivateStream fecham a conexão
+// antiga e só então chamam startACKReader para a nova: o reader antigo encerra ao
+// ver o erro de leitura da conexão fechada, e o novo opera exclusivamente sobre a
+// nova conexão. Isso evita que um reader obsoleto recarregue stream.conn e passe a
+// ler a conexão nova em paralelo com o novo reader (double-count de drainBytes).
 func (d *Dispatcher) startACKReader(streamIdx int) {
 	stream := d.streams[streamIdx]
+
+	stream.connMu.Lock()
+	conn := stream.conn
+	stream.connMu.Unlock()
+	if conn == nil {
+		return
+	}
 
 	go func() {
 		lastBaseOffset := stream.rb.Tail()
 		for {
-			stream.connMu.Lock()
-			conn := stream.conn
-			stream.connMu.Unlock()
-
 			csack, err := protocol.ReadChunkSACK(conn)
 			if err != nil {
 				return // conn fechada ou erro — sender tratará a reconexão
