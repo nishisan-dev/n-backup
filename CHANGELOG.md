@@ -9,6 +9,32 @@ e o versionamento segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+Auditoria de bugs — correções de concorrência, integridade de dados, vazamentos e robustez identificadas em review do projeto. Cada correção acompanha testes (concorrência sob `-race`).
+
+### Corrigido
+
+#### Crítico / Alto
+- **Corrupção de stream no resume single-stream**: a variável `conn` era reatribuída no resume enquanto as goroutines de sender/ACK-reader a capturavam, e os caminhos de erro não faziam join — um sender obsoleto podia escrever na nova conexão concorrentemente, intercalando bytes. A tentativa foi extraída para `runSingleStreamAttempt` (conexão por argumento + join determinístico via `RingBuffer.Interrupt`).
+- **Detector de SACK timeout reativado**: o sender resetava `lastSACKAt` a cada envio, tornando o detector de conexão morta código inalcançável. Agora a janela só reflete SACKs recebidos / (re)conexão.
+- **Write deadline no canal de controle**: writes do `pingLoop`/`Send*` sem deadline travavam o canal em conexões half-open, impedindo reconexão. Aplicado `KeepaliveInterval + 5s`.
+- **Data race no `ControlLost`** da `ParallelSession`: leitura do campo sem o mutex que `resetControlLost` usa para reatribuí-lo. Adicionado getter sob lock.
+- **Panic por `s.file` nil** nas stores de observabilidade após um `rotate()` que falha ao reabrir o arquivo (events, session-history, active-sessions, bucket-uploads). `Push` agora reabre best-effort e nunca derefencia nil.
+- **Leak de sessão paralela** em falha pós-ingestão (drain/finalize/trailer/checksum): a sessão ficava presa em fase `assembling` e nunca era reapada. Marcada `failed` e removida; `CleanupExpiredSessions` reapa fases estagnadas.
+- **Use-after-cleanup do drainer de chunks**: o drainer global escrevia em assembler já limpo (fd fechado / staging recriado). `ChunkAssembler` ganha flag `closed`; `WriteChunk` rejeita após `Finalize`/`Cleanup`.
+- **Chave remota hierárquica no post-commit**: a chave era montada só com o basename, fazendo backups de agentes distintos com o mesmo timestamp colidirem (perda de dados) e divergirem do sync retroativo. Agora usa `<prefix><agent>/<backup>/<arquivo>`. A rotação por `retain` passa a ser escopada ao agent/backup, nunca apagando objetos de outros agentes.
+- **Validação de tamanhos na config**: `ParseByteSize` rejeita overflow/negativo; `resume.buffer_size` é validado (> 0 e ≥ `chunk_size`), evitando `RingBuffer(0)` (divisão por zero) e valores absurdos silenciosos.
+
+#### Médio / Baixo
+- Crescimento ilimitado dos `sync.Map` do `ChunkBuffer` (`ForgetSession`); falso `flush stalled` quando o drainer global está ocupado com outra sessão.
+- `DeactivateStream`/`ActivateStream` agora usam CAS, evitando double-decrement de `activeCount`.
+- ACK readers do dispatcher vinculados à conexão capturada na criação (sem readers concorrentes após reconexão).
+- Cancelamento espúrio do `stallDetectReader` (race timer-vs-Read) eliminado via timestamp.
+- Exclude `/**` com prefixo multi-segmento (ex.: `var/log/**`) agora exclui corretamente.
+- Segundo SIGTERM/SIGINT encerra o `nbackup-server`; `nbackup-agent --once` cancela sessão no Ctrl-C.
+- DSCP aplicado corretamente em IPv6 (`IPV6_TCLASS`); cleanup do control channel em falha de reload (SIGHUP).
+- `next_scheduled_name` resolvido por `cron.EntryID`; `HandshakeRTT` preservado no resultado do job.
+- Throughput por stream (MBps) fiel ao intervalo mesmo sem flow rotation; data race na inicialização das stores de observabilidade; checagem de versão do protocolo alinhada (forward-compat).
+
 ---
 
 ## [v3.4.0] — 2026-03-20
