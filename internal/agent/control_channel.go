@@ -124,6 +124,14 @@ func (cc *ControlChannel) UnregisterSession(sessionID string) {
 	cc.sessions.Delete(sessionID)
 }
 
+// controlWriteDeadline aplica um deadline a cada write na conexão de controle,
+// espelhando o read timeout do reader (KeepaliveInterval + 5s). Sem isso, um write
+// numa conexão half-open bloquearia indefinidamente, travando o pingLoop e
+// impedindo a reconexão. Deve ser chamado sob writeMu, com conn != nil.
+func (cc *ControlChannel) controlWriteDeadline(conn net.Conn) {
+	conn.SetWriteDeadline(time.Now().Add(cc.cfg.Daemon.ControlChannel.KeepaliveInterval + 5*time.Second))
+}
+
 // SendProgress envia um frame ControlProgress ao server imediatamente.
 // Thread-safe via writeMu.
 func (cc *ControlChannel) SendProgress(sessionID string, totalObjects, objectsSent uint32, walkComplete bool) error {
@@ -136,6 +144,7 @@ func (cc *ControlChannel) SendProgress(sessionID string, totalObjects, objectsSe
 	}
 
 	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
 	err := protocol.WriteControlProgress(conn, sessionID, totalObjects, objectsSent, walkComplete)
 	cc.writeMu.Unlock()
 
@@ -157,6 +166,7 @@ func (cc *ControlChannel) SendStats(stats *protocol.ControlStats) error {
 	}
 
 	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
 	err := protocol.WriteControlStats(conn, stats.CPUPercent, stats.MemoryPercent, stats.DiskUsagePercent, stats.LoadAverage)
 	cc.writeMu.Unlock()
 
@@ -178,6 +188,7 @@ func (cc *ControlChannel) SendRotateACK(sessionID string, streamIndex uint8) err
 	}
 
 	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
 	err := protocol.WriteControlRotateACK(conn, sessionID, streamIndex)
 	cc.writeMu.Unlock()
 
@@ -201,6 +212,7 @@ func (cc *ControlChannel) SendIngestionDone(sessionID string) error {
 	}
 
 	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
 	err := protocol.WriteControlIngestionDone(conn, sessionID)
 	cc.writeMu.Unlock()
 
@@ -222,6 +234,7 @@ func (cc *ControlChannel) SendSlotPark(sessionID string, slotID uint8) error {
 	}
 
 	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
 	err := protocol.WriteControlSlotPark(conn, sessionID, slotID)
 	cc.writeMu.Unlock()
 
@@ -243,6 +256,7 @@ func (cc *ControlChannel) SendSlotResume(sessionID string, slotID uint8) error {
 	}
 
 	cc.writeMu.Lock()
+	cc.controlWriteDeadline(conn)
 	err := protocol.WriteControlSlotResume(conn, sessionID, slotID)
 	cc.writeMu.Unlock()
 
@@ -625,6 +639,7 @@ func (cc *ControlChannel) pingLoop() {
 			// Envia ping e snapshots por sessão com mutex de write.
 			now := time.Now().UnixNano()
 			cc.writeMu.Lock()
+			cc.controlWriteDeadline(conn)
 			err := protocol.WriteControlPing(conn, now)
 			cc.callbacksMu.RLock()
 			statsProvider := cc.statsProvider
