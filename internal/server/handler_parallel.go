@@ -186,6 +186,18 @@ func (ps *ParallelSession) aborted() (error, bool) {
 	}
 }
 
+// failParallelSession marca a sessão como falha, registra o término e a remove do
+// registro de sessões. É necessária porque CleanupExpiredSessions nunca reapa
+// sessões em fase pós-ingestão (assembling/verifying/uploading): sem a remoção
+// explícita aqui, um finalize abortado (drain/finalize/trailer/checksum) vazaria a
+// sessão para sempre — memória presa e "finalizing" eterno na WebUI.
+func (h *Handler) failParallelSession(ps *ParallelSession, reason string, startedAt time.Time, bytesWritten int64) {
+	ps.Phase.Set(PhaseFailed)
+	h.recordSessionEnd(ps.SessionID, ps.AgentName, ps.StorageName, ps.BackupName, "parallel",
+		ps.StorageInfo.CompressionMode, reason, startedAt, bytesWritten)
+	h.sessions.Delete(ps.SessionID)
+}
+
 // handleParallelBackup processa um backup paralelo.
 // A conexão primária é usada apenas como canal de controle (Trailer + FinalACK).
 // Todos os dados são recebidos via streams secundários (ParallelJoin).
@@ -381,9 +393,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	if h.chunkBuffer != nil {
 		if err := h.chunkBuffer.Flush(assembler); err != nil {
 			logger.Error("flushing chunk buffer before finalize", "error", err)
-			h.recordSessionEnd(sessionID, agentName, storageName, backupName, "parallel",
-				storageInfo.CompressionMode, "flush_timeout", now, pSession.DiskWriteBytes.Load())
-			h.sessions.Delete(sessionID)
+			h.failParallelSession(pSession, "flush_timeout", now, pSession.DiskWriteBytes.Load())
 			protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 			if h.Events != nil {
 				h.Events.PushEvent("error", "flush_timeout", agentName,
@@ -396,6 +406,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		// sem contexto do que realmente ocorreu (falha de I/O no drainSlot).
 		if err := h.chunkBuffer.SessionFailed(assembler); err != nil {
 			logger.Error("session aborted: chunk buffer drain failure", "error", err)
+			h.failParallelSession(pSession, "drain_failure", now, pSession.DiskWriteBytes.Load())
 			protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 			if h.Events != nil {
 				h.Events.PushEvent("error", "drain_failure", agentName,
@@ -418,6 +429,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	assembledPath, totalBytes, err := assembler.Finalize()
 	if err != nil {
 		logger.Error("finalizing assembly", "error", err)
+		h.failParallelSession(pSession, "finalize_error", now, pSession.DiskWriteBytes.Load())
 		protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 		return
 	}
@@ -431,6 +443,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	trailer, err := protocol.ReadTrailer(br)
 	if err != nil {
 		logger.Error("reading trailer from primary conn", "error", err)
+		h.failParallelSession(pSession, "trailer_error", now, totalBytes)
 		protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 		return
 	}
@@ -440,6 +453,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	serverChecksum, err := assembler.Checksum()
 	if err != nil {
 		logger.Error("getting assembled checksum", "error", err)
+		h.failParallelSession(pSession, "checksum_error", now, totalBytes)
 		protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 		return
 	}

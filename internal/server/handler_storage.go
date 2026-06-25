@@ -163,10 +163,15 @@ func (h *Handler) CleanupExpiredSessions(ttl time.Duration, logger *slog.Logger)
 		case *ParallelSession:
 			lastAct := time.Unix(0, s.LastActivity.Load())
 			if time.Since(lastAct) > ttl {
-				// Não expira sessões em fases pós-ingestão ativas.
+				// Não expira sessões em fases pós-ingestão ATIVAS, pois o handler dono
+				// as finaliza. Defesa em profundidade: se a sessão estagnou MUITO além
+				// do TTL nessas fases (handler travado/morto), reapa mesmo assim para
+				// não vazar indefinidamente. Fases terminais (failed/done) não entram
+				// no skip e são reapadas normalmente.
 				if s.Phase != nil {
 					phase := s.Phase.Get()
-					if phase == PhaseAssembling || phase == PhaseVerifying || phase == PhaseUploading {
+					inPostIngestion := phase == PhaseAssembling || phase == PhaseVerifying || phase == PhaseUploading
+					if inPostIngestion && time.Since(lastAct) <= 4*ttl {
 						return true
 					}
 				}
