@@ -110,6 +110,10 @@ func (s *EventStore) Push(e EventEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if !s.ensureFileLocked() {
+		return
+	}
+
 	data, err := json.Marshal(filled)
 	if err != nil {
 		return
@@ -154,6 +158,23 @@ func (s *EventStore) Close() error {
 		return s.file.Close()
 	}
 	return nil
+}
+
+// ensureFileLocked garante que s.file está aberto antes de um Write. Um rotate
+// anterior pode ter falhado ao reabrir o arquivo (EMFILE/ENOSPC/EIO transitório),
+// deixando s.file == nil; sem este guard, o Write seguinte derefenciaria nil e
+// derrubaria o servidor inteiro. Tenta reabrir best-effort para recuperar a
+// persistência assim que a condição de FS passar. Deve ser chamada com s.mu travado.
+func (s *EventStore) ensureFileLocked() bool {
+	if s.file != nil {
+		return true
+	}
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return false
+	}
+	s.file = f
+	return true
 }
 
 // rotate mantém as últimas maxLines/2 linhas do arquivo.

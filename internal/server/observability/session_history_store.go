@@ -88,6 +88,10 @@ func (s *SessionHistoryStore) Push(e SessionHistoryEntry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if !s.ensureFileLocked() {
+		return
+	}
+
 	data, err := json.Marshal(filled)
 	if err != nil {
 		return
@@ -100,6 +104,21 @@ func (s *SessionHistoryStore) Push(e SessionHistoryEntry) {
 	if s.lineCount > s.maxLines {
 		s.rotate()
 	}
+}
+
+// ensureFileLocked reabre s.file se um rotate anterior falhou ao reabri-lo,
+// evitando deref de nil no Write (panic que derrubava o servidor). Deve ser
+// chamada com s.mu travado.
+func (s *SessionHistoryStore) ensureFileLocked() bool {
+	if s.file != nil {
+		return true
+	}
+	f, err := os.OpenFile(s.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return false
+	}
+	s.file = f
+	return true
 }
 
 // Recent retorna histórico recente.
