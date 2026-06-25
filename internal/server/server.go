@@ -52,6 +52,14 @@ func Run(ctx context.Context, cfg *config.ServerConfig, logger *slog.Logger) err
 	sessions := &sync.Map{}
 	handler := NewHandler(cfg, logger, locks, sessions)
 
+	// Web UI HTTP server (observabilidade). Inicializado ANTES de qualquer goroutine
+	// que leia handler.Events/SessionHistory/etc. (a goroutine de cleanup abaixo),
+	// para que a atribuição desses ponteiros aconteça-antes da leitura — evitando a
+	// data race em que o cleanup os lia enquanto startWebUI ainda os atribuía.
+	if cfg.WebUI.Enabled {
+		startWebUI(ctx, cfg, handler, logger)
+	}
+
 	// Goroutine para cleanup de sessões expiradas
 	go func() {
 		ticker := time.NewTicker(sessionCleanupInterval)
@@ -65,11 +73,6 @@ func Run(ctx context.Context, cfg *config.ServerConfig, logger *slog.Logger) err
 			}
 		}
 	}()
-
-	// Web UI HTTP server (observabilidade)
-	if cfg.WebUI.Enabled {
-		startWebUI(ctx, cfg, handler, logger)
-	}
 
 	// Stats reporter — imprime métricas a cada 15s
 	go handler.StartStatsReporter(ctx)
@@ -133,6 +136,12 @@ func RunWithListener(ctx context.Context, ln net.Listener, cfg *config.ServerCon
 	sessions := &sync.Map{}
 	handler := NewHandler(cfg, logger, locks, sessions)
 
+	// Web UI antes da goroutine de cleanup — ver comentário em Run (evita data race
+	// na atribuição vs leitura dos ponteiros das stores de observabilidade).
+	if cfg.WebUI.Enabled {
+		startWebUI(ctx, cfg, handler, logger)
+	}
+
 	// Cleanup goroutine
 	go func() {
 		ticker := time.NewTicker(sessionCleanupInterval)
@@ -146,11 +155,6 @@ func RunWithListener(ctx context.Context, ln net.Listener, cfg *config.ServerCon
 			}
 		}
 	}()
-
-	// Web UI HTTP server (observabilidade)
-	if cfg.WebUI.Enabled {
-		startWebUI(ctx, cfg, handler, logger)
-	}
 
 	// Stats reporter
 	go handler.StartStatsReporter(ctx)

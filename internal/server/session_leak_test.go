@@ -49,6 +49,33 @@ func TestFailParallelSession_RemovesSession(t *testing.T) {
 	}
 }
 
+// TestHandler_SnapshotStreamTickBytes garante que o snapshot por intervalo move
+// TrafficIn → TickBytes e zera TrafficIn, de modo que o throughput por stream
+// reflete o intervalo (e não um contador acumulado), mesmo sem FlowRotation.
+func TestHandler_SnapshotStreamTickBytes(t *testing.T) {
+	sessions := &sync.Map{}
+	h := &Handler{sessions: sessions, cfg: &config.ServerConfig{}}
+	ps := &ParallelSession{Slots: PreallocateSlots(2)}
+	ps.Slots[0].TrafficIn.Store(1000)
+	ps.Slots[1].TrafficIn.Store(2000)
+	sessions.Store("s", ps)
+
+	h.snapshotStreamTickBytes()
+
+	if got := ps.Slots[0].TickBytes.Load(); got != 1000 {
+		t.Errorf("slot0 TickBytes=%d, want 1000", got)
+	}
+	if got := ps.Slots[0].TrafficIn.Load(); got != 0 {
+		t.Errorf("slot0 TrafficIn should reset to 0, got %d", got)
+	}
+
+	// Intervalo seguinte sem tráfego → TickBytes zera (não acumula).
+	h.snapshotStreamTickBytes()
+	if got := ps.Slots[0].TickBytes.Load(); got != 0 {
+		t.Errorf("slot0 TickBytes should be 0 after idle interval, got %d", got)
+	}
+}
+
 // TestCleanupExpiredSessions_ReapsStuckPostIngestion garante a defesa em
 // profundidade: uma sessão pós-ingestão ativa dentro de 4×ttl é mantida, mas uma
 // estagnada além de 4×ttl (handler travado) é reapada em vez de vazar.

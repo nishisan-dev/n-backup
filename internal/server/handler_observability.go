@@ -445,16 +445,11 @@ func (h *Handler) SessionDetail(id string) (*observability.SessionDetail, bool) 
 			offset := slot.Offset.Load()
 			totalOffset += offset
 
-			// Throughput por stream: usa TickBytes (snapshot do último
-			// tick de 15s) quando FlowRotation está habilitado, pois o
-			// evaluateFlowRotation faz Swap(0) nos contadores TrafficIn.
-			// Sem FlowRotation, lê direto do TrafficIn acumulado.
-			var mbps float64
-			if h.cfg.FlowRotation.Enabled {
-				mbps = float64(slot.TickBytes.Load()) / 15.0 / (1024 * 1024)
-			} else {
-				mbps = float64(slot.TrafficIn.Load()) / 15.0 / (1024 * 1024)
-			}
+			// Throughput por stream: sempre via TickBytes (snapshot do último
+			// tick de 15s). Tanto evaluateFlowRotation quanto snapshotStreamTickBytes
+			// populam TickBytes a cada tick, então a taxa reflete o intervalo
+			// independentemente de FlowRotation/StreamStats estarem habilitados.
+			mbps := float64(slot.TickBytes.Load()) / 15.0 / (1024 * 1024)
 
 			// Idle time
 			var idleSecs int64
@@ -571,7 +566,7 @@ func (h *Handler) SessionDetail(id string) (*observability.SessionDetail, bool) 
 					Phase:           asmStats.Phase,
 				},
 			},
-			Streams: streams,
+			Streams:            streams,
 			IntegrityProgress:  h.buildIntegrityProgressDTO(s.IntProgress),
 			PostCommitProgress: h.buildPostCommitProgressDTO(s.PCProgress),
 		}
@@ -740,10 +735,15 @@ func (h *Handler) StartStatsReporter(ctx context.Context) {
 			secs := interval.Seconds()
 
 			// Flow Rotation ANTES do reset de counters globais.
-			// evaluateFlowRotation faz Swap(0) nos StreamTrafficIn,
-			// garantindo que lê os bytes reais do intervalo.
+			// evaluateFlowRotation faz Swap(0) nos StreamTrafficIn → TickBytes,
+			// garantindo que lê os bytes reais do intervalo. Quando FlowRotation
+			// está desabilitado (default), snapshotStreamTickBytes faz o mesmo
+			// snapshot para que o throughput por stream reflita o intervalo e não
+			// um contador acumulado desde o início da sessão.
 			if h.cfg.FlowRotation.Enabled {
 				h.evaluateFlowRotation(secs)
+			} else {
+				h.snapshotStreamTickBytes()
 			}
 
 			// Swap-and-reset: lê o acumulado e zera
@@ -780,6 +780,24 @@ func (h *Handler) StartStatsReporter(ctx context.Context) {
 	}
 }
 
+// snapshotStreamTickBytes captura, para cada slot de cada sessão paralela, os
+// bytes recebidos no intervalo (TrafficIn.Swap(0) → TickBytes). Roda a cada tick
+// quando FlowRotation está desabilitado — caso em que evaluateFlowRotation (que
+// faria esse snapshot) não roda — para que o throughput por stream reflita o
+// intervalo e não um contador acumulado desde o início da sessão.
+func (h *Handler) snapshotStreamTickBytes() {
+	h.sessions.Range(func(_, value any) bool {
+		ps, ok := value.(*ParallelSession)
+		if !ok {
+			return true
+		}
+		for _, slot := range ps.Slots {
+			slot.TickBytes.Store(slot.TrafficIn.Swap(0))
+		}
+		return true
+	})
+}
+
 // logPerStreamStats itera sessões paralelas e loga stats por stream.
 func (h *Handler) logPerStreamStats(intervalSecs float64) {
 	h.sessions.Range(func(key, value any) bool {
@@ -790,18 +808,9 @@ func (h *Handler) logPerStreamStats(intervalSecs float64) {
 
 		var stats []streamStat
 		for _, slot := range ps.Slots {
-			// Se flow rotation está habilitado, os contadores já foram
-			// resetados por evaluateFlowRotation (Swap(0)) neste tick.
-			// Caso contrário, precisamos fazer o Swap(0) aqui para
-			// exibir a taxa do intervalo (não acumulativa).
-			var bytes int64
-			if h.cfg.FlowRotation.Enabled {
-				// Em flow rotation, o contador já foi consumido por evaluateFlowRotation.
-				// Usa snapshot do último tick para manter o log fiel ao intervalo.
-				bytes = slot.TickBytes.Load()
-			} else {
-				bytes = slot.TrafficIn.Swap(0)
-			}
+			// TickBytes já foi populado neste tick por evaluateFlowRotation ou
+			// snapshotStreamTickBytes em StartStatsReporter — fiel ao intervalo.
+			bytes := slot.TickBytes.Load()
 			mbps := float64(bytes) / intervalSecs / (1024 * 1024)
 
 			var idleSec int64

@@ -328,18 +328,26 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		case <-pSession.IngestionDone:
 			logger.Info("agent delivered IngestionDone after control reconnect")
 		case <-time.After(gracePeriod):
-			logger.Error("control channel not recovered after grace period — aborting session",
-				"grace_period", gracePeriod)
-			pSession.abort(fmt.Errorf("control channel lost and not recovered within %s", gracePeriod))
-			h.recordSessionEnd(sessionID, agentName, storageName, backupName, "parallel",
-				storageInfo.CompressionMode, "control_lost", now, pSession.DiskWriteBytes.Load())
-			h.sessions.Delete(sessionID)
-			protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
-			if h.Events != nil {
-				h.Events.PushEvent("error", "session_control_lost", agentName,
-					fmt.Sprintf("%s/%s aborted: control channel lost for %s", storageName, backupName, gracePeriod), 0)
+			// Checagem final não-bloqueante antes de abortar: se o agent entregou
+			// IngestionDone exatamente no limite do grace (corrida com o timer),
+			// conclui a sessão em vez de abortá-la indevidamente.
+			select {
+			case <-pSession.IngestionDone:
+				logger.Info("agent delivered IngestionDone at grace boundary — proceeding")
+			default:
+				logger.Error("control channel not recovered after grace period — aborting session",
+					"grace_period", gracePeriod)
+				pSession.abort(fmt.Errorf("control channel lost and not recovered within %s", gracePeriod))
+				h.recordSessionEnd(sessionID, agentName, storageName, backupName, "parallel",
+					storageInfo.CompressionMode, "control_lost", now, pSession.DiskWriteBytes.Load())
+				h.sessions.Delete(sessionID)
+				protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
+				if h.Events != nil {
+					h.Events.PushEvent("error", "session_control_lost", agentName,
+						fmt.Sprintf("%s/%s aborted: control channel lost for %s", storageName, backupName, gracePeriod), 0)
+				}
+				return
 			}
-			return
 		case <-ctx.Done():
 			logger.Error("context cancelled during control lost grace period")
 			h.sessions.Delete(sessionID)
