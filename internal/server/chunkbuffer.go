@@ -7,6 +7,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"sync"
@@ -317,38 +318,39 @@ func (cb *ChunkBuffer) drainAll() {
 // Anteriormente o erro era apenas logado e o chunk descartado silenciosamente,
 // causando "missing chunk seq N in lazy assembly" horas depois na finalização.
 func (cb *ChunkBuffer) drainSlot(slot chunkSlot) {
-	dataLen := int64(len(slot.data))
-
 	// Guard: sessão abortada — descarta chunk silenciosamente.
 	// Evita cascade de I/O errors em diretórios já removidos.
 	if _, aborted := cb.abortedSessions.Load(slot.assembler); aborted {
-		cb.inFlightBytes.Add(-dataLen)
-		cb.getSessionCounter(slot.assembler).Add(-dataLen)
-		cb.totalDrained.Add(1)
+		cb.releaseSlotBytes(slot)
 		return
 	}
 
 	var lastErr error
 	for attempt := 0; attempt < drainSlotMaxRetries; attempt++ {
-		if err := slot.assembler.WriteChunk(slot.globalSeq, bytes.NewReader(slot.data), dataLen); err != nil {
-			lastErr = err
-			cb.logger.Warn("chunk buffer drain retry",
-				"globalSeq", slot.globalSeq,
-				"attempt", attempt+1,
-				"error", err,
-			)
-			time.Sleep(drainSlotBaseBackoff * time.Duration(1<<attempt))
-			// Sessão pode ter sido abortada durante o backoff — não insiste.
-			if _, aborted := cb.abortedSessions.Load(slot.assembler); aborted {
-				cb.inFlightBytes.Add(-dataLen)
-				cb.getSessionCounter(slot.assembler).Add(-dataLen)
-				cb.totalDrained.Add(1)
-				return
-			}
-			continue
+		err := slot.assembler.WriteChunk(slot.globalSeq, bytes.NewReader(slot.data), int64(len(slot.data)))
+		if err == nil {
+			lastErr = nil
+			break
 		}
-		lastErr = nil
-		break
+		// Assembler já encerrado (Finalize/Cleanup): a sessão terminou e ninguém
+		// aguarda este chunk. Descarta sem retry e sem marcar falha — evita
+		// escrever em fd fechado / recriar staging removido (use-after-cleanup).
+		if errors.Is(err, ErrAssemblerClosed) {
+			cb.releaseSlotBytes(slot)
+			return
+		}
+		lastErr = err
+		cb.logger.Warn("chunk buffer drain retry",
+			"globalSeq", slot.globalSeq,
+			"attempt", attempt+1,
+			"error", err,
+		)
+		time.Sleep(drainSlotBaseBackoff * time.Duration(1<<attempt))
+		// Sessão pode ter sido abortada durante o backoff — não insiste.
+		if _, aborted := cb.abortedSessions.Load(slot.assembler); aborted {
+			cb.releaseSlotBytes(slot)
+			return
+		}
 	}
 	if lastErr != nil {
 		cb.logger.Error("chunk buffer drain FAILED permanently — session will be aborted",
@@ -361,10 +363,19 @@ func (cb *ChunkBuffer) drainSlot(slot chunkSlot) {
 		slot.onDrained(slot.globalSeq)
 	}
 
-	// Libera bytes globais e por sessão — após WriteChunk para que
-	// Flush() só retorne com a escrita concluída.
+	cb.releaseSlotBytes(slot)
+}
+
+// releaseSlotBytes libera os bytes reservados de um slot drenado (global e por
+// sessão) e incrementa totalDrained. Usa loadSessionCounter para NÃO recriar a
+// entrada de sessão no mapa — essencial quando ForgetSession já a removeu, evitando
+// re-leak do mapa sessionBytes por um drain tardio.
+func (cb *ChunkBuffer) releaseSlotBytes(slot chunkSlot) {
+	dataLen := int64(len(slot.data))
 	cb.inFlightBytes.Add(-dataLen)
-	cb.getSessionCounter(slot.assembler).Add(-dataLen)
+	if counter, ok := cb.loadSessionCounter(slot.assembler); ok {
+		counter.Add(-dataLen)
+	}
 	cb.totalDrained.Add(1)
 }
 
@@ -404,6 +415,20 @@ func (cb *ChunkBuffer) MarkSessionAborted(assembler *ChunkAssembler) {
 		return
 	}
 	cb.abortedSessions.Store(assembler, true)
+}
+
+// ForgetSession remove as entradas por-sessão dos mapas internos (sessionBytes,
+// failedSessions, abortedSessions). Deve ser chamada quando a sessão termina, após
+// o Cleanup do assembler, para evitar crescimento ilimitado desses sync.Map ao
+// longo da vida do servidor. Um drain tardio não recria sessionBytes (releaseSlotBytes
+// usa loadSessionCounter) e é descartado pelo guard de assembler closed.
+func (cb *ChunkBuffer) ForgetSession(assembler *ChunkAssembler) {
+	if cb == nil || assembler == nil {
+		return
+	}
+	cb.sessionBytes.Delete(assembler)
+	cb.failedSessions.Delete(assembler)
+	cb.abortedSessions.Delete(assembler)
 }
 
 // drainRateMBs calcula a taxa de drenagem em MB/s com janela deslizante de ~5s.

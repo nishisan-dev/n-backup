@@ -250,7 +250,14 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		}
 		return
 	}
-	defer assembler.Cleanup()
+	// Ao final: limpa o assembler (define closed → drains tardios são rejeitados)
+	// e remove as entradas por-sessão do ChunkBuffer (evita leak dos sync.Map).
+	defer func() {
+		assembler.Cleanup()
+		if h.chunkBuffer != nil {
+			h.chunkBuffer.ForgetSession(assembler)
+		}
+	}()
 
 	// Registra sessão paralela para que handleParallelJoin possa encontrar
 	now := time.Now()

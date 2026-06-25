@@ -7,6 +7,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -18,6 +19,65 @@ import (
 
 	"github.com/nishisan-dev/n-backup/internal/config"
 )
+
+// TestChunkAssembler_WriteChunkAfterCleanupRejected garante que WriteChunk após
+// Cleanup é rejeitado com ErrAssemblerClosed e não recria o diretório de staging
+// removido — fechando o use-after-cleanup do drainer global.
+func TestChunkAssembler_WriteChunkAfterCleanupRejected(t *testing.T) {
+	asm := newBufAssembler(t, "closed-write")
+	asm.Cleanup()
+
+	err := asm.WriteChunk(5, bytes.NewReader([]byte("data")), 4)
+	if !errors.Is(err, ErrAssemblerClosed) {
+		t.Fatalf("expected ErrAssemblerClosed, got %v", err)
+	}
+	if _, statErr := os.Stat(asm.ChunkDir()); !os.IsNotExist(statErr) {
+		t.Errorf("staging dir não deve ser recriado após Cleanup (stat err=%v)", statErr)
+	}
+}
+
+// TestChunkBuffer_DrainDiscardsClosedAssembler garante que o drainer descarta um
+// chunk cujo assembler já foi encerrado, sem marcar a sessão como falhada e
+// liberando os bytes reservados.
+func TestChunkBuffer_DrainDiscardsClosedAssembler(t *testing.T) {
+	cb := NewChunkBuffer(newBufConfig(64*1024*1024, 0.0), newBufTestLogger())
+	asm := newBufAssembler(t, "drain-closed")
+	asm.Cleanup() // closed
+
+	cb.getSessionCounter(asm).Add(10)
+	cb.inFlightBytes.Add(10)
+	cb.drainSlot(chunkSlot{globalSeq: 3, data: make([]byte, 10), assembler: asm})
+
+	if err := cb.SessionFailed(asm); err != nil {
+		t.Fatalf("drain de assembler closed não deve marcar falha, got %v", err)
+	}
+	if got := cb.inFlightBytes.Load(); got != 0 {
+		t.Errorf("inFlightBytes deveria voltar a 0, got %d", got)
+	}
+}
+
+// TestChunkBuffer_ForgetSessionClearsMaps garante que ForgetSession remove a
+// sessão dos três sync.Map (evita crescimento ilimitado ao longo da vida do server).
+func TestChunkBuffer_ForgetSessionClearsMaps(t *testing.T) {
+	cb := NewChunkBuffer(newBufConfig(64*1024*1024, 0.0), newBufTestLogger())
+	asm := newBufAssembler(t, "forget")
+
+	cb.getSessionCounter(asm).Add(5)
+	cb.failedSessions.Store(asm, fmt.Errorf("boom"))
+	cb.MarkSessionAborted(asm)
+
+	cb.ForgetSession(asm)
+
+	if _, ok := cb.sessionBytes.Load(asm); ok {
+		t.Error("sessionBytes não foi limpo")
+	}
+	if _, ok := cb.failedSessions.Load(asm); ok {
+		t.Error("failedSessions não foi limpo")
+	}
+	if _, ok := cb.abortedSessions.Load(asm); ok {
+		t.Error("abortedSessions não foi limpo")
+	}
+}
 
 // newBufTestLogger retorna um logger silencioso para testes.
 func newBufTestLogger() *slog.Logger {
