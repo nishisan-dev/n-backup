@@ -9,6 +9,10 @@ e o versionamento segue [Semantic Versioning](https://semver.org/lang/pt-BR/).
 
 ## [Unreleased]
 
+---
+
+## [v4.2.0] — 2026-06-27
+
 Auditoria de bugs — correções de concorrência, integridade de dados, vazamentos e robustez identificadas em review do projeto. Cada correção acompanha testes (concorrência sob `-race`).
 
 ### Corrigido
