@@ -127,7 +127,7 @@ func (h *Handler) runArchivePreRotate(storageInfo config.StorageInfo, archiveCan
 
 	// Para archive, finalPath não é usado (archive só envia rotatedFiles).
 	// Passamos os candidates como rotatedFiles; eles ainda existem no disco.
-	results := o.Execute(context.Background(), "", archiveCandidates, agentDir)
+	results := o.Execute(context.Background(), "", archiveCandidates, storageInfo.BaseDir, agentDir)
 	h.logPostCommitResults(results, bctx, logger)
 }
 
@@ -149,7 +149,7 @@ func (h *Handler) runPostCommitSync(storageInfo config.StorageInfo, finalPath st
 		return
 	}
 
-	results := o.Execute(context.Background(), finalPath, rotatedFiles, agentDir)
+	results := o.Execute(context.Background(), finalPath, rotatedFiles, storageInfo.BaseDir, agentDir)
 	h.logPostCommitResults(results, bctx, logger)
 }
 
@@ -195,4 +195,3 @@ func (h *Handler) logPostCommitResults(results []PostCommitResult, bctx BucketUp
 		}
 	}
 }
-

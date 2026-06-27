@@ -5,8 +5,36 @@
 package agent
 
 import (
+	"net"
 	"testing"
 )
+
+// TestApplyDSCP_IPv4AndIPv6 garante que ApplyDSCP funciona tanto em conexões IPv4
+// quanto IPv6 (usando IPV6_TCLASS para IPv6 em vez de IP_TOS, que não tem efeito).
+func TestApplyDSCP_IPv4AndIPv6(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:0", "[::1]:0"} {
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			t.Logf("skip %s (unavailable): %v", addr, err)
+			continue
+		}
+		go func() {
+			if c, err := ln.Accept(); err == nil {
+				c.Close()
+			}
+		}()
+		conn, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			ln.Close()
+			t.Fatalf("dial %s: %v", ln.Addr(), err)
+		}
+		if err := ApplyDSCP(conn, 46); err != nil { // EF
+			t.Errorf("ApplyDSCP on %s failed: %v", ln.Addr(), err)
+		}
+		conn.Close()
+		ln.Close()
+	}
+}
 
 func TestParseDSCP_ValidNames(t *testing.T) {
 	tests := []struct {

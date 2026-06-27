@@ -7,6 +7,7 @@ package server
 import (
 	"bufio"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"hash"
 	"io"
@@ -17,6 +18,12 @@ import (
 	"sync/atomic"
 	"time"
 )
+
+// ErrAssemblerClosed é retornado por WriteChunk quando o assembler já foi
+// finalizado ou limpo (Cleanup). Protege contra escrita após teardown — o drainer
+// global do ChunkBuffer pode reter chunks de uma sessão já encerrada e, sem este
+// guard, escreveria em um fd fechado ou recriaria o diretório de staging removido.
+var ErrAssemblerClosed = errors.New("chunk assembler closed")
 
 // maxChunkLength é o tamanho máximo aceitável de um chunk.
 // Protege contra headers malformados que poderiam causar OOM.
@@ -82,6 +89,7 @@ type ChunkAssembler struct {
 	pendingMemBytes   atomic.Int64  // bytes pendentes em memória
 	totalBytes        atomic.Int64  // total de bytes escritos no output
 	finalized         atomic.Bool   // true após Finalize() completar
+	closed            atomic.Bool   // true após Finalize() ou Cleanup() — rejeita WriteChunk
 	pendingCount      atomic.Int32  // len(pendingChunks) mantido via atomic
 	lazyMaxSeq        atomic.Uint32 // maior seq recebido em lazy mode
 	assembling        atomic.Bool   // true durante finalizeLazy()
@@ -242,6 +250,13 @@ func NewChunkAssemblerWithOptions(sessionID, agentDir string, logger *slog.Logge
 // Nota sobre o lock: usa unlocks explícitos (não defer) para permitir que
 // saveOutOfOrder libere/readquira ca.mu durante I/O de disco sem reentrada.
 func (ca *ChunkAssembler) WriteChunk(globalSeq uint32, data io.Reader, length int64) error {
+	// Rejeita escrita após teardown (Finalize/Cleanup). Pré-check atômico rápido
+	// evita ler dados e recriar diretórios para um drain tardio; a checagem
+	// autoritativa sob ca.mu ocorre abaixo.
+	if ca.closed.Load() {
+		return ErrAssemblerClosed
+	}
+
 	// Proteção contra OOM: rejeita chunks com tamanho absurdo (header malformado).
 	if length <= 0 || length > maxChunkLength {
 		return fmt.Errorf("chunk seq %d has invalid length %d (max %d)", globalSeq, length, maxChunkLength)
@@ -256,6 +271,14 @@ func (ca *ChunkAssembler) WriteChunk(globalSeq uint32, data io.Reader, length in
 	}
 
 	ca.mu.Lock()
+
+	// Checagem autoritativa sob o lock: Finalize/Cleanup definem closed sob ca.mu,
+	// então aqui não há TOCTOU — um drain tardio nunca escreve em fd fechado nem
+	// recria o diretório de staging removido.
+	if ca.closed.Load() {
+		ca.mu.Unlock()
+		return ErrAssemblerClosed
+	}
 
 	if ca.mode == AssemblerModeLazy {
 		err := ca.writeChunkLazy(globalSeq, buf)
@@ -597,6 +620,7 @@ func (ca *ChunkAssembler) Finalize() (string, int64, error) {
 	}
 	copy(ca.checksum[:], ca.hasher.Sum(nil))
 	ca.finalized.Store(true)
+	ca.closed.Store(true) // nenhum WriteChunk após Finalize
 
 	total := ca.totalBytes.Load()
 	ca.logger.Info("assembly finalized",
@@ -665,6 +689,8 @@ func (ca *ChunkAssembler) Checksum() ([32]byte, error) {
 func (ca *ChunkAssembler) Cleanup() error {
 	ca.mu.Lock()
 	defer ca.mu.Unlock()
+
+	ca.closed.Store(true) // rejeita qualquer WriteChunk de drain tardio
 
 	// Se não foi finalizado, fecha e remove o arquivo de saída parcial
 	if ca.outFile != nil && !ca.finalized.Load() {

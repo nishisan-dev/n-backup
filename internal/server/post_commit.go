@@ -16,12 +16,27 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nishisan-dev/n-backup/internal/config"
 	"github.com/nishisan-dev/n-backup/internal/objstore"
 )
+
+// remoteKey constrói a chave remota a partir do prefixo do bucket e do caminho
+// local relativo ao BaseDir do storage, preservando a hierarquia agent/backup/.
+// Espelha exatamente o esquema do sync retroativo (sync_storage.go: Prefix +
+// RelPath), garantindo um espelho 1:1 e evitando que dois agentes/backups com o
+// mesmo timestamp colidam na mesma chave (sobrescrita/perda de dados).
+func remoteKey(prefix, baseDir, localPath string) string {
+	rel, err := filepath.Rel(baseDir, localPath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		// Fallback defensivo (localPath deveria estar sob baseDir).
+		rel = filepath.Base(localPath)
+	}
+	return prefix + filepath.ToSlash(rel)
+}
 
 // PostCommitOrchestrator gerencia envio de backups para Object Storage após commit local.
 type PostCommitOrchestrator struct {
@@ -80,7 +95,10 @@ func NewPostCommitOrchestrator(
 //
 // Modos bloqueantes (offload) são aguardados antes do retorno.
 // Modos não-bloqueantes (sync, archive) são executados em goroutines fire-and-forget.
-func (o *PostCommitOrchestrator) Execute(ctx context.Context, finalPath string, rotatedFiles []string, agentDir string) []PostCommitResult {
+// baseDir é o BaseDir do storage — usado para derivar a chave remota relativa
+// (agent/backup/<arquivo>), espelhando o sync retroativo. agentDir é o diretório
+// agent/backup que contém o backup e os rotacionados.
+func (o *PostCommitOrchestrator) Execute(ctx context.Context, finalPath string, rotatedFiles []string, baseDir, agentDir string) []PostCommitResult {
 	if o == nil || len(o.buckets) == 0 {
 		return nil
 	}
@@ -121,11 +139,11 @@ func (o *PostCommitOrchestrator) Execute(ctx context.Context, finalPath string, 
 
 			switch bt.cfg.Mode {
 			case config.BucketModeSync:
-				err = o.executeSync(ctx, bt, finalPath, rotatedFiles, logger)
+				err = o.executeSync(ctx, bt, finalPath, rotatedFiles, baseDir, agentDir, logger)
 			case config.BucketModeOffload:
-				err = o.executeOffload(ctx, bt, finalPath, logger)
+				err = o.executeOffload(ctx, bt, finalPath, baseDir, agentDir, logger)
 			case config.BucketModeArchive:
-				err = o.executeArchive(ctx, bt, rotatedFiles, agentDir, logger)
+				err = o.executeArchive(ctx, bt, rotatedFiles, baseDir, agentDir, logger)
 			}
 
 			result := PostCommitResult{
@@ -173,20 +191,23 @@ func (o *PostCommitOrchestrator) HasBlockingBuckets() bool {
 
 // executeSync: upload do backup + delete espelhado dos rotated.
 // sync_strategy: safe (default) faz upload primeiro; space_efficient deleta primeiro.
-func (o *PostCommitOrchestrator) executeSync(ctx context.Context, bt bucketTarget, finalPath string, rotatedFiles []string, logger *slog.Logger) error {
-	remotePath := bt.cfg.Prefix + filepath.Base(finalPath)
+func (o *PostCommitOrchestrator) executeSync(ctx context.Context, bt bucketTarget, finalPath string, rotatedFiles []string, baseDir, agentDir string, logger *slog.Logger) error {
+	remotePath := remoteKey(bt.cfg.Prefix, baseDir, finalPath)
 
-	if bt.cfg.SyncStrategy == config.SyncStrategySpaceEfficient {
-		// Delete primeiro para liberar espaço no bucket
+	mirrorDelete := func() {
 		for _, name := range rotatedFiles {
-			remoteKey := bt.cfg.Prefix + name
-			if err := bt.backend.Delete(ctx, remoteKey); err != nil {
-				logger.Warn("sync space_efficient: mirror delete failed (non-fatal)", "key", remoteKey, "error", err)
+			key := remoteKey(bt.cfg.Prefix, baseDir, filepath.Join(agentDir, name))
+			if err := bt.backend.Delete(ctx, key); err != nil {
+				logger.Warn("sync mirror delete failed (non-fatal)", "key", key, "error", err)
 			} else {
-				logger.Info("sync space_efficient: mirror deleted", "key", remoteKey)
+				logger.Info("sync mirror deleted", "key", key)
 			}
 		}
-		// Depois faz upload do novo backup
+	}
+
+	if bt.cfg.SyncStrategy == config.SyncStrategySpaceEfficient {
+		// Delete primeiro para liberar espaço no bucket, depois faz upload.
+		mirrorDelete()
 		if err := o.uploadWithRetry(ctx, bt.backend, finalPath, remotePath, logger); err != nil {
 			return fmt.Errorf("sync upload: %w", err)
 		}
@@ -197,23 +218,13 @@ func (o *PostCommitOrchestrator) executeSync(ctx context.Context, bt bucketTarge
 	if err := o.uploadWithRetry(ctx, bt.backend, finalPath, remotePath, logger); err != nil {
 		return fmt.Errorf("sync upload: %w", err)
 	}
-
-	// Espelhar deletes do Rotate local
-	for _, name := range rotatedFiles {
-		remoteKey := bt.cfg.Prefix + name
-		if err := bt.backend.Delete(ctx, remoteKey); err != nil {
-			logger.Warn("sync mirror delete failed (non-fatal)", "key", remoteKey, "error", err)
-		} else {
-			logger.Info("sync mirror deleted", "key", remoteKey)
-		}
-	}
-
+	mirrorDelete()
 	return nil
 }
 
 // executeOffload: upload + delete local + rotate no bucket via retain.
-func (o *PostCommitOrchestrator) executeOffload(ctx context.Context, bt bucketTarget, finalPath string, logger *slog.Logger) error {
-	remotePath := bt.cfg.Prefix + filepath.Base(finalPath)
+func (o *PostCommitOrchestrator) executeOffload(ctx context.Context, bt bucketTarget, finalPath string, baseDir, agentDir string, logger *slog.Logger) error {
+	remotePath := remoteKey(bt.cfg.Prefix, baseDir, finalPath)
 
 	// Upload
 	if err := o.uploadWithRetry(ctx, bt.backend, finalPath, remotePath, logger); err != nil {
@@ -229,8 +240,9 @@ func (o *PostCommitOrchestrator) executeOffload(ctx context.Context, bt bucketTa
 		logger.Info("offload: local file removed", "path", finalPath)
 	}
 
-	// Rotate no bucket
-	if err := o.rotateBucket(ctx, bt, logger); err != nil {
+	// Rotate no bucket — ESCOPADO ao subpath agent/backup deste storage, para nunca
+	// apagar backups de outros agentes/backups que compartilham o mesmo prefixo.
+	if err := o.rotateBucket(ctx, bt, bucketScopePrefix(bt.cfg.Prefix, baseDir, agentDir), logger); err != nil {
 		logger.Warn("offload: bucket rotation failed (non-fatal)", "error", err)
 	}
 
@@ -238,7 +250,7 @@ func (o *PostCommitOrchestrator) executeOffload(ctx context.Context, bt bucketTa
 }
 
 // executeArchive: upload dos arquivos rotated + rotate no bucket via retain.
-func (o *PostCommitOrchestrator) executeArchive(ctx context.Context, bt bucketTarget, rotatedFiles []string, agentDir string, logger *slog.Logger) error {
+func (o *PostCommitOrchestrator) executeArchive(ctx context.Context, bt bucketTarget, rotatedFiles []string, baseDir, agentDir string, logger *slog.Logger) error {
 	if len(rotatedFiles) == 0 {
 		logger.Info("archive: no rotated files to archive")
 		return nil
@@ -246,7 +258,7 @@ func (o *PostCommitOrchestrator) executeArchive(ctx context.Context, bt bucketTa
 
 	for _, name := range rotatedFiles {
 		localPath := filepath.Join(agentDir, name)
-		remotePath := bt.cfg.Prefix + name
+		remotePath := remoteKey(bt.cfg.Prefix, baseDir, localPath)
 
 		// O arquivo pode já ter sido deletado pelo Rotate — tenta enviar se existir
 		if _, err := os.Stat(localPath); os.IsNotExist(err) {
@@ -260,17 +272,27 @@ func (o *PostCommitOrchestrator) executeArchive(ctx context.Context, bt bucketTa
 		}
 	}
 
-	// Rotate no bucket
-	if err := o.rotateBucket(ctx, bt, logger); err != nil {
+	// Rotate no bucket — escopado ao subpath agent/backup deste storage.
+	if err := o.rotateBucket(ctx, bt, bucketScopePrefix(bt.cfg.Prefix, baseDir, agentDir), logger); err != nil {
 		logger.Warn("archive: bucket rotation failed (non-fatal)", "error", err)
 	}
 
 	return nil
 }
 
-// rotateBucket aplica retain no bucket, removendo objetos excedentes.
-func (o *PostCommitOrchestrator) rotateBucket(ctx context.Context, bt bucketTarget, logger *slog.Logger) error {
-	objs, err := bt.backend.List(ctx, bt.cfg.Prefix)
+// bucketScopePrefix retorna o prefixo de listagem que isola os objetos do
+// agent/backup corrente (Prefix + agent/backup/), para que a rotação por retain
+// nunca alcance objetos de outros agentes/backups sob o mesmo prefixo.
+func bucketScopePrefix(prefix, baseDir, agentDir string) string {
+	return remoteKey(prefix, baseDir, agentDir) + "/"
+}
+
+// rotateBucket aplica retain no bucket, removendo objetos excedentes DENTRO do
+// scopePrefix (Prefix + agent/backup/). Escopar a listagem é essencial: sem isso,
+// a rotação após o backup do agente A apagaria backups de B sob o mesmo prefixo —
+// em offload (cópia primária no bucket) isso é perda permanente de dados.
+func (o *PostCommitOrchestrator) rotateBucket(ctx context.Context, bt bucketTarget, scopePrefix string, logger *slog.Logger) error {
+	objs, err := bt.backend.List(ctx, scopePrefix)
 	if err != nil {
 		return fmt.Errorf("listing bucket objects: %w", err)
 	}

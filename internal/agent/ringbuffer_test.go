@@ -195,6 +195,51 @@ func TestRingBuffer_ReadAtWaitsForData(t *testing.T) {
 	}
 }
 
+// TestRingBuffer_Interrupt verifica que Interrupt() acorda um leitor bloqueado em
+// ReadAt fazendo-o retornar ErrReadInterrupted, sem fechar o buffer — o produtor
+// continua escrevendo e leituras subsequentes funcionam normalmente.
+func TestRingBuffer_Interrupt(t *testing.T) {
+	rb := NewRingBuffer(256)
+
+	got := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 5)
+		_, err := rb.ReadAt(0, buf)
+		got <- err
+	}()
+
+	// ReadAt deve bloquear (sem dados).
+	select {
+	case err := <-got:
+		t.Fatalf("ReadAt should block, returned early: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	// Interrupt deve desbloquear o leitor com ErrReadInterrupted.
+	rb.Interrupt()
+	select {
+	case err := <-got:
+		if err != ErrReadInterrupted {
+			t.Fatalf("expected ErrReadInterrupted, got %v", err)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("Interrupt should unblock ReadAt")
+	}
+
+	// O buffer permanece utilizável após Interrupt: Write + ReadAt funcionam.
+	if _, err := rb.Write([]byte("hello")); err != nil {
+		t.Fatalf("Write after Interrupt failed: %v", err)
+	}
+	buf := make([]byte, 5)
+	n, err := rb.ReadAt(0, buf)
+	if err != nil {
+		t.Fatalf("ReadAt after Interrupt failed: %v", err)
+	}
+	if !bytes.Equal(buf[:n], []byte("hello")) {
+		t.Fatalf("expected hello, got %q", buf[:n])
+	}
+}
+
 func TestRingBuffer_ReadFullAtWaitsForCompleteRange(t *testing.T) {
 	rb := NewRingBuffer(256)
 

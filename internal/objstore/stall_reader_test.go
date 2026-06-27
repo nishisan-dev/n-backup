@@ -103,6 +103,55 @@ func TestStallDetectReader_DefaultTimeout(t *testing.T) {
 	}
 }
 
+// TestStallDetectReader_ContinuousActivityNoCancel garante que atividade
+// contínua (leituras mais frequentes que stallTimeout) nunca cancela o upload,
+// mesmo com o timer disparando concorrentemente — o fix da race timer-vs-Read.
+func TestStallDetectReader_ContinuousActivityNoCancel(t *testing.T) {
+	stallTimeout := 100 * time.Millisecond
+	pr := &pacedReader{interval: stallTimeout / 2, total: 8}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	r := newStallDetectReader(pr, stallTimeout, cancel)
+	defer r.Close()
+
+	buf := make([]byte, 1)
+	for i := 0; i < pr.total; i++ {
+		n, err := r.Read(buf)
+		if err != nil {
+			t.Fatalf("read %d: %v", i, err)
+		}
+		if n != 1 {
+			t.Fatalf("read %d: n=%d", i, n)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("context cancelled despite continuous activity at read %d", i)
+		default:
+		}
+	}
+}
+
+// pacedReader entrega 1 byte por Read após dormir interval, total vezes.
+type pacedReader struct {
+	interval time.Duration
+	count    int
+	total    int
+}
+
+func (p *pacedReader) Read(b []byte) (int, error) {
+	if p.count >= p.total {
+		return 0, io.EOF
+	}
+	time.Sleep(p.interval)
+	p.count++
+	if len(b) > 0 {
+		b[0] = 'x'
+	}
+	return 1, nil
+}
+
 // slowReader é um io.Reader que trava após N bytes lidos.
 type slowReader struct {
 	data       []byte

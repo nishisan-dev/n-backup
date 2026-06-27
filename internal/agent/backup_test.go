@@ -6,9 +6,15 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
+	"runtime"
+	"sync"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -148,5 +154,83 @@ func TestBackupConstants(t *testing.T) {
 	}
 	if MaxBackupDuration <= 0 {
 		t.Errorf("MaxBackupDuration should be > 0, got %v", MaxBackupDuration)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// runSingleStreamAttempt lifecycle
+// ---------------------------------------------------------------------------
+
+// TestRunSingleStreamAttempt_ResumeJoinsGoroutines verifica que, quando uma
+// tentativa falha (conexão cai), runSingleStreamAttempt retorna ssResume SOMENTE
+// após encerrar (join) as goroutines de sender e ACK reader — nenhum sender
+// obsoleto sobrevive para escrever na conexão da próxima tentativa (a race C1).
+func TestRunSingleStreamAttempt_ResumeJoinsGoroutines(t *testing.T) {
+	before := runtime.NumGoroutine()
+
+	rb := NewRingBuffer(1 << 20)
+	// Alimenta o ring buffer com dados a enviar (produtor "ainda rodando").
+	payload := bytes.Repeat([]byte("x"), 256*1024)
+	if _, err := rb.Write(payload); err != nil {
+		t.Fatalf("seed write: %v", err)
+	}
+
+	clientConn, serverConn := net.Pipe()
+
+	// Servidor: lê alguns bytes e fecha a conexão para forçar falha → resume.
+	go func() {
+		buf := make([]byte, 4096)
+		read := 0
+		for read < 64*1024 {
+			n, err := serverConn.Read(buf)
+			read += n
+			if err != nil {
+				break
+			}
+		}
+		serverConn.Close()
+	}()
+
+	var sendOffset int64
+	var sendMu sync.Mutex
+	var pr *StreamResult
+	var pe error
+	producerDone := make(chan struct{}) // produtor nunca conclui nesta tentativa
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	type res struct {
+		outcome ssAttemptResult
+		err     error
+	}
+	resCh := make(chan res, 1)
+	go func() {
+		o, e := runSingleStreamAttempt(ctx, clientConn, rb, &sendOffset, &sendMu, producerDone, &pr, &pe, logger)
+		resCh <- res{o, e}
+	}()
+
+	select {
+	case r := <-resCh:
+		if r.outcome != ssResume {
+			t.Fatalf("expected ssResume on connection failure, got outcome=%d err=%v", r.outcome, r.err)
+		}
+	case <-time.After(8 * time.Second):
+		t.Fatal("runSingleStreamAttempt did not return — goroutines not joined")
+	}
+
+	// As goroutines de sender/ack já foram encerradas (o retorno depende do join).
+	// Confirma que não houve vazamento, com tolerância para o scheduler.
+	leaked := true
+	for i := 0; i < 50; i++ {
+		if runtime.NumGoroutine() <= before+1 {
+			leaked = false
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if leaked {
+		t.Fatalf("goroutine leak after resume: before=%d after=%d", before, runtime.NumGoroutine())
 	}
 }

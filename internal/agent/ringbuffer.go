@@ -11,9 +11,10 @@ import (
 
 // Erros do RingBuffer.
 var (
-	ErrBufferClosed   = errors.New("ringbuffer: closed")
-	ErrOffsetExpired  = errors.New("ringbuffer: offset no longer in buffer")
-	ErrOffsetNotReady = errors.New("ringbuffer: offset not yet written")
+	ErrBufferClosed    = errors.New("ringbuffer: closed")
+	ErrOffsetExpired   = errors.New("ringbuffer: offset no longer in buffer")
+	ErrOffsetNotReady  = errors.New("ringbuffer: offset not yet written")
+	ErrReadInterrupted = errors.New("ringbuffer: read interrupted")
 )
 
 // RingBuffer é um buffer circular thread-safe com backpressure.
@@ -29,7 +30,10 @@ type RingBuffer struct {
 	tail int64 // posição mais antiga ainda no buffer (avançada por Advance)
 
 	closed bool
-	mu     sync.Mutex
+	// readGen é incrementado por Interrupt() para acordar leitores bloqueados em
+	// ReadAt e fazê-los retornar ErrReadInterrupted sem fechar o buffer.
+	readGen int64
+	mu      sync.Mutex
 	// notFull sinaliza que há espaço para escrita
 	notFull sync.Cond
 	// notEmpty sinaliza que há dados para leitura
@@ -107,9 +111,15 @@ func (rb *RingBuffer) ReadAt(offset int64, p []byte) (int, error) {
 		return 0, ErrOffsetExpired
 	}
 
-	// Espera até ter dados no offset ou fechar
-	for offset >= rb.head && !rb.closed {
+	// Espera até ter dados no offset, fechar, ou ser interrompido
+	gen := rb.readGen
+	for offset >= rb.head && !rb.closed && gen == rb.readGen {
 		rb.notEmpty.Wait()
+	}
+
+	// Interrompido por Interrupt() — encerra a leitura sem tratar como erro real
+	if gen != rb.readGen {
+		return 0, ErrReadInterrupted
 	}
 
 	// Se fechou e não tem dados no offset
@@ -197,6 +207,17 @@ func (rb *RingBuffer) Tail() int64 {
 	rb.mu.Lock()
 	defer rb.mu.Unlock()
 	return rb.tail
+}
+
+// Interrupt acorda leitores bloqueados em ReadAt fazendo-os retornar
+// ErrReadInterrupted, sem fechar o buffer (o produtor continua escrevendo).
+// Usado para encerrar deterministicamente a goroutine sender numa troca de
+// conexão (resume), evitando que um sender obsoleto sobreviva à reconexão.
+func (rb *RingBuffer) Interrupt() {
+	rb.mu.Lock()
+	rb.readGen++
+	rb.notEmpty.Broadcast()
+	rb.mu.Unlock()
 }
 
 // Close fecha o buffer. Write retorna erro, ReadAt retorna dados restantes.

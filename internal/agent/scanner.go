@@ -117,6 +117,21 @@ func (s *Scanner) isExcluded(relPath string, isDir bool) bool {
 		// Patterns com "/**" suffix — exclui diretório e todo conteúdo recursivamente
 		if strings.HasSuffix(pattern, "/**") {
 			prefix := strings.TrimSuffix(pattern, "/**")
+			if strings.Contains(prefix, string(os.PathSeparator)) {
+				// Prefixo multi-segmento (ex: "var/log/**"): casa contra o relPath
+				// como caminho enraizado, não por componente — caso contrário
+				// filepath.Match("var/log", "var") nunca casaria e a exclusão seria
+				// silenciosamente inócua.
+				if relPath == prefix || strings.HasPrefix(relPath, prefix+string(os.PathSeparator)) {
+					return true
+				}
+				// Suporta glob no prefixo multi-segmento (ex: "var/*/cache/**").
+				if matched, _ := filepath.Match(prefix, relPath); matched {
+					return true
+				}
+				continue
+			}
+			// Prefixo de um único componente: casa o nome do diretório em qualquer nível.
 			for _, part := range parts {
 				if matched, _ := filepath.Match(prefix, part); matched {
 					return true

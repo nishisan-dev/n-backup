@@ -115,6 +115,10 @@ func RunDaemon(configPath string, cfg *config.AgentConfig, logger *slog.Logger) 
 			sched, err = NewScheduler(cfg, logger, runFn, controlCh)
 			if err != nil {
 				logger.Error("failed to create scheduler after reload", "error", err)
+				// Não vaza o control channel recém-iniciado neste reload.
+				if controlCh != nil {
+					controlCh.Stop()
+				}
 				return fmt.Errorf("reload scheduler: %w", err)
 			}
 			sched.Start()

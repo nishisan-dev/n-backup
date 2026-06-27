@@ -65,14 +65,25 @@ func ApplyDSCP(conn net.Conn, dscp int) error {
 	// TOS byte = DSCP (6 bits) << 2 | ECN (2 bits, leave as 0)
 	tosValue := dscp << 2
 
+	// Em sockets IPv6, IP_TOS não tem efeito — a opção correta é IPV6_TCLASS.
+	// Detecta a família pelo endereço remoto (To4()==nil ⇒ IPv6).
+	isIPv6 := false
+	if addr, ok := tcpConn.RemoteAddr().(*net.TCPAddr); ok && addr.IP != nil && addr.IP.To4() == nil {
+		isIPv6 = true
+	}
+
 	var sysErr error
 	if err := rawConn.Control(func(fd uintptr) {
-		sysErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, tosValue)
+		if isIPv6 {
+			sysErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS, tosValue)
+		} else {
+			sysErr = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_IP, syscall.IP_TOS, tosValue)
+		}
 	}); err != nil {
 		return fmt.Errorf("control fd for DSCP: %w", err)
 	}
 	if sysErr != nil {
-		return fmt.Errorf("setsockopt IP_TOS=%d: %w", tosValue, sysErr)
+		return fmt.Errorf("setsockopt DSCP=%d (ipv6=%v): %w", tosValue, isIPv6, sysErr)
 	}
 
 	return nil

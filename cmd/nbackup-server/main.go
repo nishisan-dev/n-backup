@@ -40,17 +40,16 @@ func main() {
 
 	cfg.WarnDeprecated(logger)
 
-	// Context com cancelamento via signal
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	// Context cancelado no primeiro SIGTERM/SIGINT. NotifyContext restaura a
+	// disposição padrão dos sinais após o primeiro, de modo que um SEGUNDO
+	// SIGTERM/SIGINT encerra o processo imediatamente (force-stop) — antes, o
+	// handler lia apenas um sinal e exigia SIGKILL para abortar um shutdown lento.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	go func() {
-		sig := <-sigCh
-		logger.Info("received signal, shutting down", "signal", sig)
-		cancel()
+		<-ctx.Done()
+		logger.Info("received signal, shutting down")
 	}()
 
 	if err := server.Run(ctx, cfg, logger); err != nil {

@@ -20,15 +20,20 @@ import (
 const defaultStallTimeout = 5 * time.Minute
 
 // stallDetectReader wraps an io.Reader and cancels a context if no data
-// flows for longer than stallTimeout. Every successful Read resets the timer.
+// flows for longer than stallTimeout. Cada Read bem-sucedido apenas registra o
+// instante da última atividade; o timer, ao disparar, compara contra esse
+// instante e re-arma se houve leitura recente, em vez de resetar o timer no
+// caminho de leitura. Isso elimina a race timer-fire-vs-Reset em que o callback
+// cancelava um upload saudável que acabara de progredir.
 type stallDetectReader struct {
 	inner        io.Reader
 	stallTimeout time.Duration
 	cancelFunc   func() // cancela o contexto do upload
 
-	mu      sync.Mutex
-	timer   *time.Timer
-	stopped bool
+	mu           sync.Mutex
+	timer        *time.Timer
+	stopped      bool
+	lastReadNano int64 // UnixNano do último Read com n>0 (protegido por mu)
 }
 
 // newStallDetectReader cria um reader com detecção de stall.
@@ -42,30 +47,43 @@ func newStallDetectReader(inner io.Reader, stallTimeout time.Duration, cancelFun
 		inner:        inner,
 		stallTimeout: stallTimeout,
 		cancelFunc:   cancelFunc,
+		lastReadNano: time.Now().UnixNano(),
 	}
 
-	r.timer = time.AfterFunc(stallTimeout, func() {
-		r.mu.Lock()
-		defer r.mu.Unlock()
-		if !r.stopped {
-			r.stopped = true
-			r.cancelFunc()
-		}
-	})
+	r.timer = time.AfterFunc(stallTimeout, r.onTimeout)
 
 	return r
 }
 
-// Read lê do reader interno e reseta o timer de inatividade a cada leitura
-// bem-sucedida (n > 0). Se o reader retornar 0 bytes sem erro, o timer
-// continua contando — eventual stall será detectado.
+// onTimeout é invocado pelo timer. Se houve leitura dentro de stallTimeout,
+// re-arma para o tempo restante (falso alarme — atividade recente). Caso
+// contrário, cancela o upload por inatividade.
+func (r *stallDetectReader) onTimeout() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.stopped {
+		return
+	}
+
+	sinceRead := time.Since(time.Unix(0, r.lastReadNano))
+	if sinceRead < r.stallTimeout {
+		// Atividade recente — re-arma para o restante da janela.
+		r.timer.Reset(r.stallTimeout - sinceRead)
+		return
+	}
+
+	r.stopped = true
+	r.cancelFunc()
+}
+
+// Read lê do reader interno e registra o instante da última leitura bem-sucedida
+// (n > 0). O timer de inatividade não é resetado aqui — apenas o timestamp é
+// atualizado, evitando a corrida entre Reset e o disparo do timer.
 func (r *stallDetectReader) Read(p []byte) (int, error) {
 	n, err := r.inner.Read(p)
 	if n > 0 {
 		r.mu.Lock()
-		if !r.stopped {
-			r.timer.Reset(r.stallTimeout)
-		}
+		r.lastReadNano = time.Now().UnixNano()
 		r.mu.Unlock()
 	}
 	return n, err

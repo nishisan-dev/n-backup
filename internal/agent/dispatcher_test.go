@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -358,6 +359,94 @@ func TestDispatcher_WaitAllSendersContext(t *testing.T) {
 	}
 	if err != context.DeadlineExceeded {
 		t.Errorf("expected DeadlineExceeded, got %v", err)
+	}
+}
+
+// TestDispatcher_DeactivateStreamConcurrent verifica que chamadas concorrentes a
+// DeactivateStream (sender + autoscaler) decrementam activeCount no máximo uma vez
+// (CAS), nunca produzindo contagem negativa pelo check-then-act anterior.
+func TestDispatcher_DeactivateStreamConcurrent(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	conn := &mockConn{}
+	d := NewDispatcher(DispatcherConfig{
+		MaxStreams:  1,
+		BufferSize:  1024 * 1024,
+		ChunkSize:   256,
+		SessionID:   "test-deactivate",
+		ServerAddr:  "localhost:9847",
+		AgentName:   "test-agent",
+		StorageName: "test-storage",
+		Logger:      logger,
+	})
+	activateStreamManually(d, 0, conn)
+	if got := d.ActiveStreams(); got != 1 {
+		t.Fatalf("expected 1 active stream, got %d", got)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			d.DeactivateStream(0)
+		}()
+	}
+	wg.Wait()
+
+	if got := d.ActiveStreams(); got != 0 {
+		t.Fatalf("expected activeCount 0 after concurrent deactivate, got %d", got)
+	}
+}
+
+// TestDispatcher_SACKTimedOut valida o detector de conexão morta por SACK timeout.
+// Antes do fix, o sender resetava lastSACKAt a cada envio, tornando o detector
+// código morto (elapsed≈0). Agora a janela só é movida ao receber SACK / reconectar,
+// e o timeout só arma com dados não confirmados.
+func TestDispatcher_SACKTimedOut(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	d := NewDispatcher(DispatcherConfig{
+		MaxStreams:    1,
+		BufferSize:    1024 * 1024,
+		ChunkSize:     256,
+		SessionID:     "test-sack-timeout",
+		ServerAddr:    "localhost:9847",
+		AgentName:     "test-agent",
+		StorageName:   "test-storage",
+		Logger:        logger,
+		SACKTimeoutFn: func() time.Duration { return time.Second },
+	})
+	stream := d.streams[0]
+
+	// Sem dados não confirmados → nunca dá timeout (evita falso-positivo no startup).
+	stream.lastSACKAt.Store(time.Now().Add(-time.Hour).UnixNano())
+	if d.sackTimedOut(stream) {
+		t.Fatal("no unacked data: should not time out")
+	}
+
+	// Escreve no ring buffer → há bytes não confirmados (Head>Tail).
+	if _, err := stream.rb.Write(make([]byte, 256)); err != nil {
+		t.Fatalf("rb.Write: %v", err)
+	}
+	if !stream.HasUnackedData() {
+		t.Fatal("expected unacked data after write")
+	}
+
+	// lastSACKAt zerado → guard impede falso-positivo.
+	stream.lastSACKAt.Store(0)
+	if d.sackTimedOut(stream) {
+		t.Fatal("lastSACKAt==0: should not time out")
+	}
+
+	// SACK recente → dentro da janela.
+	stream.lastSACKAt.Store(time.Now().UnixNano())
+	if d.sackTimedOut(stream) {
+		t.Fatal("recent SACK: should not time out")
+	}
+
+	// SACK antigo (além do timeout efetivo, piso 5s) → timeout dispara.
+	stream.lastSACKAt.Store(time.Now().Add(-10 * time.Second).UnixNano())
+	if !d.sackTimedOut(stream) {
+		t.Fatal("stale SACK with unacked data: should time out")
 	}
 }
 

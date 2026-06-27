@@ -138,13 +138,13 @@ func (sr *StatsReporter) report() {
 	var nextJobName string
 	now := time.Now()
 
-	for i, cronEntry := range entries {
+	for _, cronEntry := range entries {
 		next := cronEntry.Next
 		if next.After(now) && (nextTime.IsZero() || next.Before(nextTime)) {
 			nextTime = next
-			if i < len(jobs) {
-				nextJobName = jobs[i].Entry.Name
-			}
+			// Casa o entry com seu job pelo EntryID (cron.Entries() é ordenado por
+			// próxima ativação, não por ordem de registro).
+			nextJobName = sr.scheduler.jobNameForEntry(cronEntry.ID)
 		}
 	}
 

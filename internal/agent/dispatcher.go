@@ -482,6 +482,21 @@ func (s *ParallelStream) HasUnackedData() bool {
 	return s.rb.Tail() < s.rb.Head()
 }
 
+// sackTimedOut indica que o stream tem dados não confirmados e nenhum ChunkSACK
+// chegou dentro do timeout efetivo — sinal de conexão morta (half-open). A janela
+// é medida por lastSACKAt, atualizado apenas ao RECEBER um SACK e na (re)conexão,
+// nunca no envio de dados (do contrário o detector nunca dispararia).
+func (d *Dispatcher) sackTimedOut(s *ParallelStream) bool {
+	if d.sackTimeoutFn == nil || !s.HasUnackedData() {
+		return false
+	}
+	last := s.lastSACKAt.Load()
+	if last <= 0 {
+		return false
+	}
+	return time.Since(time.Unix(0, last)) > d.effectiveSACKTimeout()
+}
+
 func (d *Dispatcher) effectiveSACKTimeout() time.Duration {
 	if d.sackTimeoutFn == nil {
 		return sackTimeoutMin
@@ -835,33 +850,20 @@ func (d *Dispatcher) startSenderWithRetry(streamIdx int) {
 			stream.advanceNormalLocked(int64(len(frame)))
 			stream.sendMu.Unlock()
 
-			// Reseta SACK timer após envio real de dados.
-			// Evita falso-positivo durante startup quando o producer
-			// ainda não gerou dados e nenhum SACK é esperado.
-			stream.lastSACKAt.Store(time.Now().UnixNano())
-
-			// SACK timeout: se o agent enviou chunks mas nenhum SACK chegou no período,
-			// a conn está morta. Fecha a conn para que o próximo writeFrame falhe e
-			// entre no retry loop.
-			if d.sackTimeoutFn != nil {
-				last := stream.lastSACKAt.Load()
-				if last > 0 {
-					elapsed := time.Since(time.Unix(0, last))
-					if elapsed > d.sackTimeoutFn() {
-						d.logger.Warn("SACK timeout exceeded, closing connection for retry",
-							"stream", streamIdx,
-							"elapsed", elapsed,
-							"timeout", d.sackTimeoutFn(),
-						)
-						stream.connMu.Lock()
-						if stream.conn != nil {
-							stream.conn.Close()
-						}
-						stream.connMu.Unlock()
-						// Não avançamos — o próximo writeFrame vai falhar → retry
-						continue
-					}
+			// SACK timeout: detecta conexão morta (peer vivo no socket mas que
+			// parou de confirmar) e fecha a conn para forçar reconexão.
+			if d.sackTimedOut(stream) {
+				d.logger.Warn("SACK timeout exceeded, closing connection for retry",
+					"stream", streamIdx,
+					"timeout", d.effectiveSACKTimeout(),
+				)
+				stream.connMu.Lock()
+				if stream.conn != nil {
+					stream.conn.Close()
 				}
+				stream.connMu.Unlock()
+				// Não avançamos — o próximo writeFrame vai falhar → retry
+				continue
 			}
 
 			// Per-N-chunk rotation: após enviar N chunks com sucesso,
@@ -966,16 +968,25 @@ func (d *Dispatcher) reconnectStream(streamIdx int, flags byte) (int64, error) {
 }
 
 // startACKReader inicia a goroutine que lê ChunkSACKs do server para um stream.
+// O reader é vinculado à conexão vigente NO MOMENTO da chamada (capturada uma
+// única vez). Numa reconexão, reconnectStream/ActivateStream fecham a conexão
+// antiga e só então chamam startACKReader para a nova: o reader antigo encerra ao
+// ver o erro de leitura da conexão fechada, e o novo opera exclusivamente sobre a
+// nova conexão. Isso evita que um reader obsoleto recarregue stream.conn e passe a
+// ler a conexão nova em paralelo com o novo reader (double-count de drainBytes).
 func (d *Dispatcher) startACKReader(streamIdx int) {
 	stream := d.streams[streamIdx]
+
+	stream.connMu.Lock()
+	conn := stream.conn
+	stream.connMu.Unlock()
+	if conn == nil {
+		return
+	}
 
 	go func() {
 		lastBaseOffset := stream.rb.Tail()
 		for {
-			stream.connMu.Lock()
-			conn := stream.conn
-			stream.connMu.Unlock()
-
 			csack, err := protocol.ReadChunkSACK(conn)
 			if err != nil {
 				return // conn fechada ou erro — sender tratará a reconexão
@@ -1018,9 +1029,23 @@ func (d *Dispatcher) ActivateStream(streamIdx int) error {
 	if stream.dead.Load() {
 		return fmt.Errorf("stream %d is permanently dead", streamIdx)
 	}
-	if stream.active.Load() {
+
+	// Reserva a ativação atomicamente: se outro caller já ativou (ou está
+	// ativando) este stream, retorna sem duplicar conexão nem contador. O par
+	// CAS+AddInt32 evita o double-increment do check-then-act anterior.
+	if !stream.active.CompareAndSwap(false, true) {
 		return nil // já ativo
 	}
+	atomic.AddInt32(&d.activeCount, 1)
+
+	// Reverte a reserva em qualquer falha antes de iniciar o sender.
+	activated := false
+	defer func() {
+		if !activated {
+			stream.active.Store(false)
+			atomic.AddInt32(&d.activeCount, -1)
+		}
+	}()
 
 	// Conecta ao server
 	dialer := &net.Dialer{Timeout: 30 * time.Second}
@@ -1068,8 +1093,13 @@ func (d *Dispatcher) ActivateStream(streamIdx int) error {
 	stream.conn = tlsConn
 	stream.connMu.Unlock()
 
-	stream.active.Store(true)
-	atomic.AddInt32(&d.activeCount, 1)
+	// Inicializa a janela de SACK timeout no instante da ativação, para que um
+	// stream que nunca recebe um SACK (conexão morta desde o início) ainda seja
+	// detectado pelo sender (HasUnackedData + lastSACKAt).
+	stream.lastSACKAt.Store(time.Now().UnixNano())
+
+	// Ativação concluída — não reverter a reserva.
+	activated = true
 
 	// Inicia sender com retry e ACK reader
 	d.startSenderWithRetry(streamIdx)
@@ -1087,11 +1117,12 @@ func (d *Dispatcher) DeactivateStream(streamIdx int) {
 	}
 
 	stream := d.streams[streamIdx]
-	if !stream.active.Load() {
+	// CAS garante que apenas o caller que efetivamente desativa decrementa o
+	// contador — dois callers concorrentes (sender + autoscaler) não podem mais
+	// causar double-decrement de activeCount.
+	if !stream.active.CompareAndSwap(true, false) {
 		return
 	}
-
-	stream.active.Store(false)
 	atomic.AddInt32(&d.activeCount, -1)
 	d.logger.Info("parallel stream deactivated", "stream", streamIdx)
 	d.notifyStreamChange()

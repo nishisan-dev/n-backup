@@ -134,7 +134,7 @@ func (h *Handler) handleControlChannel(ctx context.Context, conn net.Conn, logge
 			return true
 		}
 		select {
-		case <-ps.ControlLost:
+		case <-ps.controlLostChan():
 			// Control channel estava perdido — reconexão restabelece
 			ps.resetControlLost()
 			logger.Info("control channel reassociated with active session", "session", ps.SessionID)

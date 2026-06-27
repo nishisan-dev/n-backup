@@ -142,6 +142,16 @@ func (ps *ParallelSession) resetControlLost() {
 	ps.controlLostOnce = sync.Once{}
 }
 
+// controlLostChan retorna o channel ControlLost sob controlLostMu. Os selects que
+// aguardam o sinal devem capturar o canal por este getter ANTES do select, pois
+// resetControlLost reatribui o campo concorrentemente — ler o campo direto dentro
+// do select é uma data race (e pode aguardar um canal já trocado).
+func (ps *ParallelSession) controlLostChan() <-chan struct{} {
+	ps.controlLostMu.Lock()
+	defer ps.controlLostMu.Unlock()
+	return ps.ControlLost
+}
+
 // abort marca a sessão como abortada, fecha o channel Aborted e cancela todos os slots.
 func (ps *ParallelSession) abort(err error) {
 	if err != nil {
@@ -174,6 +184,18 @@ func (ps *ParallelSession) aborted() (error, bool) {
 	default:
 		return nil, false
 	}
+}
+
+// failParallelSession marca a sessão como falha, registra o término e a remove do
+// registro de sessões. É necessária porque CleanupExpiredSessions nunca reapa
+// sessões em fase pós-ingestão (assembling/verifying/uploading): sem a remoção
+// explícita aqui, um finalize abortado (drain/finalize/trailer/checksum) vazaria a
+// sessão para sempre — memória presa e "finalizing" eterno na WebUI.
+func (h *Handler) failParallelSession(ps *ParallelSession, reason string, startedAt time.Time, bytesWritten int64) {
+	ps.Phase.Set(PhaseFailed)
+	h.recordSessionEnd(ps.SessionID, ps.AgentName, ps.StorageName, ps.BackupName, "parallel",
+		ps.StorageInfo.CompressionMode, reason, startedAt, bytesWritten)
+	h.sessions.Delete(ps.SessionID)
 }
 
 // handleParallelBackup processa um backup paralelo.
@@ -228,7 +250,14 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		}
 		return
 	}
-	defer assembler.Cleanup()
+	// Ao final: limpa o assembler (define closed → drains tardios são rejeitados)
+	// e remove as entradas por-sessão do ChunkBuffer (evita leak dos sync.Map).
+	defer func() {
+		assembler.Cleanup()
+		if h.chunkBuffer != nil {
+			h.chunkBuffer.ForgetSession(assembler)
+		}
+	}()
 
 	// Registra sessão paralela para que handleParallelJoin possa encontrar
 	now := time.Now()
@@ -285,10 +314,12 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 
 	// Espera sinal explícito do agent (ControlIngestionDone) ou timeout.
 	// StreamWg.Wait() só garante cleanup das goroutines após o sinal.
+	// Captura o canal sob mutex antes do select (resetControlLost pode trocá-lo).
+	controlLost := pSession.controlLostChan()
 	select {
 	case <-pSession.IngestionDone:
 		logger.Info("agent confirmed ingestion complete")
-	case <-pSession.ControlLost:
+	case <-controlLost:
 		// Control channel caiu — aguarda reconexão por grace period antes de abortar.
 		gracePeriod := h.cfg.ControlLostGracePeriod
 		logger.Warn("control channel lost during active session, waiting for reconnection",
@@ -297,18 +328,26 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		case <-pSession.IngestionDone:
 			logger.Info("agent delivered IngestionDone after control reconnect")
 		case <-time.After(gracePeriod):
-			logger.Error("control channel not recovered after grace period — aborting session",
-				"grace_period", gracePeriod)
-			pSession.abort(fmt.Errorf("control channel lost and not recovered within %s", gracePeriod))
-			h.recordSessionEnd(sessionID, agentName, storageName, backupName, "parallel",
-				storageInfo.CompressionMode, "control_lost", now, pSession.DiskWriteBytes.Load())
-			h.sessions.Delete(sessionID)
-			protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
-			if h.Events != nil {
-				h.Events.PushEvent("error", "session_control_lost", agentName,
-					fmt.Sprintf("%s/%s aborted: control channel lost for %s", storageName, backupName, gracePeriod), 0)
+			// Checagem final não-bloqueante antes de abortar: se o agent entregou
+			// IngestionDone exatamente no limite do grace (corrida com o timer),
+			// conclui a sessão em vez de abortá-la indevidamente.
+			select {
+			case <-pSession.IngestionDone:
+				logger.Info("agent delivered IngestionDone at grace boundary — proceeding")
+			default:
+				logger.Error("control channel not recovered after grace period — aborting session",
+					"grace_period", gracePeriod)
+				pSession.abort(fmt.Errorf("control channel lost and not recovered within %s", gracePeriod))
+				h.recordSessionEnd(sessionID, agentName, storageName, backupName, "parallel",
+					storageInfo.CompressionMode, "control_lost", now, pSession.DiskWriteBytes.Load())
+				h.sessions.Delete(sessionID)
+				protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
+				if h.Events != nil {
+					h.Events.PushEvent("error", "session_control_lost", agentName,
+						fmt.Sprintf("%s/%s aborted: control channel lost for %s", storageName, backupName, gracePeriod), 0)
+				}
+				return
 			}
-			return
 		case <-ctx.Done():
 			logger.Error("context cancelled during control lost grace period")
 			h.sessions.Delete(sessionID)
@@ -369,9 +408,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	if h.chunkBuffer != nil {
 		if err := h.chunkBuffer.Flush(assembler); err != nil {
 			logger.Error("flushing chunk buffer before finalize", "error", err)
-			h.recordSessionEnd(sessionID, agentName, storageName, backupName, "parallel",
-				storageInfo.CompressionMode, "flush_timeout", now, pSession.DiskWriteBytes.Load())
-			h.sessions.Delete(sessionID)
+			h.failParallelSession(pSession, "flush_timeout", now, pSession.DiskWriteBytes.Load())
 			protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 			if h.Events != nil {
 				h.Events.PushEvent("error", "flush_timeout", agentName,
@@ -384,6 +421,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 		// sem contexto do que realmente ocorreu (falha de I/O no drainSlot).
 		if err := h.chunkBuffer.SessionFailed(assembler); err != nil {
 			logger.Error("session aborted: chunk buffer drain failure", "error", err)
+			h.failParallelSession(pSession, "drain_failure", now, pSession.DiskWriteBytes.Load())
 			protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 			if h.Events != nil {
 				h.Events.PushEvent("error", "drain_failure", agentName,
@@ -406,6 +444,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	assembledPath, totalBytes, err := assembler.Finalize()
 	if err != nil {
 		logger.Error("finalizing assembly", "error", err)
+		h.failParallelSession(pSession, "finalize_error", now, pSession.DiskWriteBytes.Load())
 		protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 		return
 	}
@@ -419,6 +458,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	trailer, err := protocol.ReadTrailer(br)
 	if err != nil {
 		logger.Error("reading trailer from primary conn", "error", err)
+		h.failParallelSession(pSession, "trailer_error", now, totalBytes)
 		protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 		return
 	}
@@ -428,6 +468,7 @@ func (h *Handler) handleParallelBackup(ctx context.Context, conn net.Conn, br io
 	serverChecksum, err := assembler.Checksum()
 	if err != nil {
 		logger.Error("getting assembled checksum", "error", err)
+		h.failParallelSession(pSession, "checksum_error", now, totalBytes)
 		protocol.WriteFinalACK(conn, protocol.FinalStatusWriteError)
 		return
 	}

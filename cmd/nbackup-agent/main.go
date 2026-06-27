@@ -9,6 +9,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/nishisan-dev/n-backup/internal/agent"
 	"github.com/nishisan-dev/n-backup/internal/config"
@@ -37,8 +39,12 @@ func main() {
 	defer logCloser.Close()
 
 	if *once {
-		// Execução única — roda todos os backups sequencialmente
-		if err := agent.RunAllBackups(context.Background(), cfg, *showProgress, logger); err != nil {
+		// Execução única — roda todos os backups sequencialmente. Usa um contexto
+		// cancelável por SIGINT/SIGTERM para que Ctrl-C encerre limpamente o control
+		// channel e a sessão ativa (antes, context.Background() abandonava ambos).
+		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+		defer stop()
+		if err := agent.RunAllBackups(ctx, cfg, *showProgress, logger); err != nil {
 			logger.Error("backup failed", "error", err)
 			os.Exit(1)
 		}

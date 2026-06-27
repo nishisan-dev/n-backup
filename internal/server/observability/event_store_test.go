@@ -12,6 +12,46 @@ import (
 	"testing"
 )
 
+// TestEventStore_PushSurvivesNilFile garante que um Push após um rotate que
+// deixou s.file == nil (erro transitório de FS) não causa panic e recupera a
+// persistência reabrindo o arquivo, em vez de derrubar o servidor.
+func TestEventStore_PushSurvivesNilFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "events.jsonl")
+
+	store, err := NewEventStore(path, 100, 10000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	// Simula o estado deixado por um rotate que falhou ao reabrir o arquivo.
+	store.mu.Lock()
+	if store.file != nil {
+		store.file.Close()
+	}
+	store.file = nil
+	store.mu.Unlock()
+
+	// Não deve entrar em panic; deve reabrir e persistir.
+	store.PushEvent("info", "after_nil", "web-01", "recovered", 0)
+
+	store.mu.Lock()
+	recovered := store.file != nil
+	store.mu.Unlock()
+	if !recovered {
+		t.Fatal("expected store to reopen file after nil")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) == 0 {
+		t.Error("expected event to be persisted after recovery")
+	}
+}
+
 func TestEventStore_PushAndRecent(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "events.jsonl")

@@ -9,12 +9,127 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nishisan-dev/n-backup/internal/config"
 	"github.com/nishisan-dev/n-backup/internal/protocol"
 )
+
+// deadlineRecorderConn registra o último write deadline aplicado e descarta os
+// writes — usado para verificar que os Send* aplicam SetWriteDeadline.
+type deadlineRecorderConn struct {
+	mu            sync.Mutex
+	writeDeadline time.Time
+	writeCalled   bool
+}
+
+func (c *deadlineRecorderConn) Read(b []byte) (int, error) { select {} }
+func (c *deadlineRecorderConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	c.writeCalled = true
+	c.mu.Unlock()
+	return len(b), nil
+}
+func (c *deadlineRecorderConn) Close() error        { return nil }
+func (c *deadlineRecorderConn) LocalAddr() net.Addr { return &net.TCPAddr{} }
+func (c *deadlineRecorderConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{}
+}
+func (c *deadlineRecorderConn) SetDeadline(t time.Time) error     { return nil }
+func (c *deadlineRecorderConn) SetReadDeadline(t time.Time) error { return nil }
+func (c *deadlineRecorderConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	c.writeDeadline = t
+	c.mu.Unlock()
+	return nil
+}
+
+// TestControlChannel_SendRotateACKConn_DropsOnReplacedConn garante que o ACK de
+// rotate é enviado na conexão que recebeu o ControlRotate e descartado se a
+// conexão de controle foi substituída por uma reconexão.
+func TestControlChannel_SendRotateACKConn_DropsOnReplacedConn(t *testing.T) {
+	rec := &deadlineRecorderConn{}
+	other := &deadlineRecorderConn{}
+	cc := &ControlChannel{
+		cfg: &config.AgentConfig{
+			Daemon: config.DaemonInfo{
+				ControlChannel: config.ControlChannelConfig{KeepaliveInterval: time.Second},
+			},
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		stopCh: make(chan struct{}),
+	}
+	cc.connMu.Lock()
+	cc.conn = rec
+	cc.connMu.Unlock()
+
+	if err := cc.sendRotateACKConn(rec, "sess", 0); err != nil {
+		t.Fatalf("expected ACK on current conn, got %v", err)
+	}
+	rec.mu.Lock()
+	wrote := rec.writeCalled
+	rec.mu.Unlock()
+	if !wrote {
+		t.Error("expected write on the current conn")
+	}
+
+	// Simula reconexão: conn substituída. O ACK na conn antiga deve ser dropado.
+	cc.connMu.Lock()
+	cc.conn = other
+	cc.connMu.Unlock()
+	if err := cc.sendRotateACKConn(rec, "sess", 0); err == nil {
+		t.Error("expected RotateACK to be dropped when conn was replaced")
+	}
+	other.mu.Lock()
+	otherWrote := other.writeCalled
+	other.mu.Unlock()
+	if otherWrote {
+		t.Error("must not write the ACK to the replaced connection")
+	}
+}
+
+// TestControlChannel_SendAppliesWriteDeadline garante que os writes do canal de
+// controle aplicam um deadline (KeepaliveInterval + 5s). Sem ele, um write numa
+// conexão half-open bloquearia indefinidamente, travando o pingLoop e o reconnect.
+func TestControlChannel_SendAppliesWriteDeadline(t *testing.T) {
+	rec := &deadlineRecorderConn{}
+	cc := &ControlChannel{
+		cfg: &config.AgentConfig{
+			Daemon: config.DaemonInfo{
+				ControlChannel: config.ControlChannelConfig{
+					KeepaliveInterval: 10 * time.Second,
+				},
+			},
+		},
+		logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		stopCh: make(chan struct{}),
+	}
+	cc.connMu.Lock()
+	cc.conn = rec
+	cc.connMu.Unlock()
+
+	before := time.Now()
+	if err := cc.SendIngestionDone("sess"); err != nil {
+		t.Fatalf("SendIngestionDone: %v", err)
+	}
+
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	if !rec.writeCalled {
+		t.Fatal("expected a write to occur")
+	}
+	if rec.writeDeadline.IsZero() {
+		t.Fatal("expected SetWriteDeadline to be applied before the write")
+	}
+	// Esperado ~ now + 15s (10s keepalive + 5s). Tolerância generosa.
+	min := before.Add(14 * time.Second)
+	max := before.Add(17 * time.Second)
+	if rec.writeDeadline.Before(min) || rec.writeDeadline.After(max) {
+		t.Fatalf("write deadline %v fora da janela esperada [%v, %v]", rec.writeDeadline, min, max)
+	}
+}
 
 // TestControlChannel_StopUnblocksRead verifica que Stop() retorna rapidamente
 // mesmo quando a goroutine está bloqueada em um read (ReadControlPong).

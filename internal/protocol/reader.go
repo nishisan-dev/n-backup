@@ -53,7 +53,11 @@ func ReadHandshake(r io.Reader) (*Handshake, error) {
 	if _, err := io.ReadFull(r, version[:]); err != nil {
 		return nil, fmt.Errorf("reading handshake version: %w", err)
 	}
-	if version[0] != ProtocolVersion {
+	// Rejeita apenas versões ESTRITAMENTE mais antigas, alinhando com a política do
+	// handshake single-stream (handler_single.go: handshakeVersion < ProtocolVersion).
+	// Antes, o exact-match (!=) fazia um client mais novo passar no handshake mas
+	// falhar no Resume/ParallelJoin — inconsistência de forward-compat.
+	if version[0] < ProtocolVersion {
 		return nil, ErrInvalidVersion
 	}
 
@@ -218,7 +222,11 @@ func ReadResume(r io.Reader) (*Resume, error) {
 	if _, err := io.ReadFull(r, version[:]); err != nil {
 		return nil, fmt.Errorf("reading resume version: %w", err)
 	}
-	if version[0] != ProtocolVersion {
+	// Rejeita apenas versões ESTRITAMENTE mais antigas, alinhando com a política do
+	// handshake single-stream (handler_single.go: handshakeVersion < ProtocolVersion).
+	// Antes, o exact-match (!=) fazia um client mais novo passar no handshake mas
+	// falhar no Resume/ParallelJoin — inconsistência de forward-compat.
+	if version[0] < ProtocolVersion {
 		return nil, ErrInvalidVersion
 	}
 
@@ -337,7 +345,11 @@ func ReadParallelJoin(r io.Reader) (*ParallelJoin, error) {
 	if _, err := io.ReadFull(r, version[:]); err != nil {
 		return nil, fmt.Errorf("reading parallel join version: %w", err)
 	}
-	if version[0] != ProtocolVersion {
+	// Rejeita apenas versões ESTRITAMENTE mais antigas, alinhando com a política do
+	// handshake single-stream (handler_single.go: handshakeVersion < ProtocolVersion).
+	// Antes, o exact-match (!=) fazia um client mais novo passar no handshake mas
+	// falhar no Resume/ParallelJoin — inconsistência de forward-compat.
+	if version[0] < ProtocolVersion {
 		return nil, ErrInvalidVersion
 	}
 

@@ -112,6 +112,23 @@ storages:
 > Credenciais são referenciadas por **variáveis de ambiente** — nunca coloque valores diretamente no YAML.
 > Configure as variáveis no systemd (`Environment=` ou `EnvironmentFile=`) ou no shell.
 
+### Layout das chaves remotas
+
+Os objetos são escritos com chave hierárquica, preservando a estrutura local
+`<agent>/<backup>/<arquivo>` relativa ao `base_dir` do storage:
+
+```
+<prefix><agent>/<backup>/<timestamp>.tar.gz
+# ex.: scripts/web-01/daily/2026-06-25T00-00-00-000.tar.gz
+```
+
+Esse esquema é idêntico ao do sync retroativo (`nbackup-server sync-storage`) e
+garante um espelho **1:1** entre disco e bucket. Como um mesmo storage hospeda
+vários agentes/backups que compartilham os buckets, a hierarquia evita que dois
+backups com o mesmo timestamp colidam na mesma chave. A rotação por `retain` é
+escopada ao subpath `<prefix><agent>/<backup>/`, nunca apagando objetos de outros
+agentes/backups sob o mesmo prefixo.
+
 ---
 
 ## 🔐 Segurança de Credenciais

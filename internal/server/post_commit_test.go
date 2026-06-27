@@ -32,10 +32,21 @@ func newTestOrchestrator(t *testing.T, buckets []config.BucketConfig, backends m
 	return o
 }
 
+// setupAgentBackup cria baseDir/<agent>/<backup> e retorna (baseDir, agentDir),
+// reproduzindo o layout real de um storage (AtomicWriter usa baseDir/agent/backup).
+func setupAgentBackup(t *testing.T, agent, backup string) (baseDir, agentDir string) {
+	t.Helper()
+	baseDir = t.TempDir()
+	agentDir = filepath.Join(baseDir, agent, backup)
+	if err := os.MkdirAll(agentDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return baseDir, agentDir
+}
+
 func TestPostCommit_SyncMode(t *testing.T) {
 	mock := objstore.NewMockBackend()
-	// Simula backups antigos já no bucket
-	mock.Seed("scripts/old-backup-1.tar.gz", "scripts/old-backup-2.tar.gz")
+	mock.Seed("scripts/web-01/daily/old-backup-1.tar.gz", "scripts/web-01/daily/old-backup-2.tar.gz")
 
 	buckets := []config.BucketConfig{{
 		Name:     "s3-mirror",
@@ -48,75 +59,84 @@ func TestPostCommit_SyncMode(t *testing.T) {
 	backends := map[string]*objstore.MockBackend{"s3-mirror": mock}
 	o := newTestOrchestrator(t, buckets, backends)
 
-	// Cria arquivo local de backup para upload
-	tmpDir := t.TempDir()
-	backupFile := filepath.Join(tmpDir, "2026-01-01T00-00-00-000.tar.gz")
-	if err := os.WriteFile(backupFile, []byte("backup data"), 0644); err != nil {
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "2026-01-01T00-00-00-000.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("backup data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Simula que o Rotate removeu "old-backup-2.tar.gz"
 	rotated := []string{"old-backup-2.tar.gz"}
 
-	results := o.Execute(context.Background(), backupFile, rotated, tmpDir)
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-	if !results[0].Success {
-		t.Fatalf("sync should succeed, got error: %v", results[0].Error)
+	results := o.Execute(context.Background(), backupFile, rotated, baseDir, agentDir)
+	if len(results) != 1 || !results[0].Success {
+		t.Fatalf("sync should succeed: %+v", results)
 	}
 
-	// Deve ter feito upload do novo backup
-	if len(mock.UploadCalls) != 1 || mock.UploadCalls[0] != "scripts/2026-01-01T00-00-00-000.tar.gz" {
-		t.Errorf("expected upload of new backup, got %v", mock.UploadCalls)
+	// Upload com a chave hierárquica (agent/backup), não o basename achatado.
+	wantUpload := "scripts/web-01/daily/2026-01-01T00-00-00-000.tar.gz"
+	if len(mock.UploadCalls) != 1 || mock.UploadCalls[0] != wantUpload {
+		t.Errorf("expected upload of %q, got %v", wantUpload, mock.UploadCalls)
 	}
 
-	// Deve ter deletado o backup rotated do bucket
-	if len(mock.DeleteCalls) != 1 || mock.DeleteCalls[0] != "scripts/old-backup-2.tar.gz" {
-		t.Errorf("expected delete of rotated backup, got %v", mock.DeleteCalls)
+	wantDelete := "scripts/web-01/daily/old-backup-2.tar.gz"
+	if len(mock.DeleteCalls) != 1 || mock.DeleteCalls[0] != wantDelete {
+		t.Errorf("expected delete of %q, got %v", wantDelete, mock.DeleteCalls)
 	}
 
-	// Arquivo local deve continuar existindo
 	if _, err := os.Stat(backupFile); err != nil {
 		t.Errorf("local file should still exist: %v", err)
 	}
 }
 
+// TestPostCommit_SyncMode_NoCrossAgentCollision garante que dois agentes com o
+// mesmo timestamp de backup produzem chaves remotas distintas (a hierarquia
+// agent/backup evita a colisão que sobrescrevia dados no bucket).
+func TestPostCommit_SyncMode_NoCrossAgentCollision(t *testing.T) {
+	mock := objstore.NewMockBackend()
+	buckets := []config.BucketConfig{{
+		Name: "s3-mirror", Provider: "s3", Bucket: "b", Prefix: "scripts/", Mode: config.BucketModeSync,
+	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"s3-mirror": mock})
+
+	ts := "2026-01-01T00-00-00-000.tar.gz"
+	for _, agent := range []string{"web-01", "web-02"} {
+		baseDir, agentDir := setupAgentBackup(t, agent, "daily")
+		f := filepath.Join(agentDir, ts)
+		if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if r := o.Execute(context.Background(), f, nil, baseDir, agentDir); !r[0].Success {
+			t.Fatalf("agent %s sync failed: %v", agent, r[0].Error)
+		}
+	}
+
+	keys := mock.ObjectKeys()
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 distinct keys (no collision), got %d: %v", len(keys), keys)
+	}
+}
+
 func TestPostCommit_OffloadMode(t *testing.T) {
 	mock := objstore.NewMockBackend()
-
 	buckets := []config.BucketConfig{{
-		Name:     "offload-nas",
-		Provider: "s3",
-		Bucket:   "primary-backups",
-		Prefix:   "scripts/",
-		Mode:     config.BucketModeOffload,
-		Retain:   3,
+		Name: "offload-nas", Provider: "s3", Bucket: "primary-backups",
+		Prefix: "scripts/", Mode: config.BucketModeOffload, Retain: 3,
 	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"offload-nas": mock})
 
-	backends := map[string]*objstore.MockBackend{"offload-nas": mock}
-	o := newTestOrchestrator(t, buckets, backends)
-
-	tmpDir := t.TempDir()
-	backupFile := filepath.Join(tmpDir, "2026-01-01T00-00-00-000.tar.gz")
-	if err := os.WriteFile(backupFile, []byte("backup data"), 0644); err != nil {
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "2026-01-01T00-00-00-000.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("backup data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	results := o.Execute(context.Background(), backupFile, nil, tmpDir)
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
+	results := o.Execute(context.Background(), backupFile, nil, baseDir, agentDir)
+	if len(results) != 1 || !results[0].Success {
+		t.Fatalf("offload should succeed: %+v", results)
 	}
-	if !results[0].Success {
-		t.Fatalf("offload should succeed, got error: %v", results[0].Error)
-	}
-
-	// Upload deve ter sido feito
 	if len(mock.UploadCalls) != 1 {
 		t.Fatalf("expected 1 upload call, got %d", len(mock.UploadCalls))
 	}
-
-	// Arquivo local deve ter sido removido
 	if _, err := os.Stat(backupFile); !os.IsNotExist(err) {
 		t.Error("local file should have been removed by offload")
 	}
@@ -127,33 +147,22 @@ func TestPostCommit_OffloadMode_UploadFailPreservesLocal(t *testing.T) {
 	mock.UploadErr = fmt.Errorf("simulated upload failure")
 
 	buckets := []config.BucketConfig{{
-		Name:     "offload-fail",
-		Provider: "s3",
-		Bucket:   "primary-backups",
-		Prefix:   "scripts/",
-		Mode:     config.BucketModeOffload,
-		Retain:   3,
+		Name: "offload-fail", Provider: "s3", Bucket: "primary-backups",
+		Prefix: "scripts/", Mode: config.BucketModeOffload, Retain: 3,
 	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"offload-fail": mock})
+	o.maxRetry = 1
 
-	backends := map[string]*objstore.MockBackend{"offload-fail": mock}
-	o := newTestOrchestrator(t, buckets, backends)
-	o.maxRetry = 1 // acelera test
-
-	tmpDir := t.TempDir()
-	backupFile := filepath.Join(tmpDir, "2026-01-01T00-00-00-000.tar.gz")
-	if err := os.WriteFile(backupFile, []byte("backup data"), 0644); err != nil {
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "2026-01-01T00-00-00-000.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("backup data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	results := o.Execute(context.Background(), backupFile, nil, tmpDir)
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
+	results := o.Execute(context.Background(), backupFile, nil, baseDir, agentDir)
 	if results[0].Success {
 		t.Fatal("offload with upload error should fail")
 	}
-
-	// Arquivo local DEVE sobreviver quando upload falha
 	if _, err := os.Stat(backupFile); err != nil {
 		t.Errorf("local file must survive when upload fails: %v", err)
 	}
@@ -161,81 +170,112 @@ func TestPostCommit_OffloadMode_UploadFailPreservesLocal(t *testing.T) {
 
 func TestPostCommit_ArchiveMode(t *testing.T) {
 	mock := objstore.NewMockBackend()
-
 	buckets := []config.BucketConfig{{
-		Name:     "cold-archive",
-		Provider: "s3",
-		Bucket:   "cold-backups",
-		Prefix:   "scripts/",
-		Mode:     config.BucketModeArchive,
-		Retain:   5,
+		Name: "cold-archive", Provider: "s3", Bucket: "cold-backups",
+		Prefix: "scripts/", Mode: config.BucketModeArchive, Retain: 5,
 	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"cold-archive": mock})
 
-	backends := map[string]*objstore.MockBackend{"cold-archive": mock}
-	o := newTestOrchestrator(t, buckets, backends)
-
-	tmpDir := t.TempDir()
-
-	// Cria arquivos que seriam rotacionados
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
 	for _, name := range []string{"old-1.tar.gz", "old-2.tar.gz"} {
-		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte("old backup"), 0644); err != nil {
+		if err := os.WriteFile(filepath.Join(agentDir, name), []byte("old backup"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 
 	rotated := []string{"old-1.tar.gz", "old-2.tar.gz"}
-	results := o.Execute(context.Background(), "/fake/new-backup.tar.gz", rotated, tmpDir)
-
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
+	results := o.Execute(context.Background(), "", rotated, baseDir, agentDir)
+	if len(results) != 1 || !results[0].Success {
+		t.Fatalf("archive should succeed: %+v", results)
 	}
-	if !results[0].Success {
-		t.Fatalf("archive should succeed, got error: %v", results[0].Error)
-	}
-
-	// Upload dos 2 arquivos rotated
 	if len(mock.UploadCalls) != 2 {
 		t.Fatalf("expected 2 upload calls, got %d: %v", len(mock.UploadCalls), mock.UploadCalls)
+	}
+	// As chaves devem ser hierárquicas.
+	want := "scripts/web-01/daily/old-1.tar.gz"
+	if mock.UploadCalls[0] != want {
+		t.Errorf("expected archive key %q, got %q", want, mock.UploadCalls[0])
 	}
 }
 
 func TestPostCommit_OffloadRetainRotatesBucket(t *testing.T) {
 	mock := objstore.NewMockBackend()
-	// Pré-popula com 4 backups no bucket, retain=3
 	mock.Seed(
-		"scripts/2026-01-01.tar.gz",
-		"scripts/2026-01-02.tar.gz",
-		"scripts/2026-01-03.tar.gz",
-		"scripts/2026-01-04.tar.gz",
+		"scripts/web-01/daily/2026-01-01.tar.gz",
+		"scripts/web-01/daily/2026-01-02.tar.gz",
+		"scripts/web-01/daily/2026-01-03.tar.gz",
+		"scripts/web-01/daily/2026-01-04.tar.gz",
 	)
 
 	buckets := []config.BucketConfig{{
-		Name:     "offload-rotate",
-		Provider: "s3",
-		Bucket:   "test-bucket",
-		Prefix:   "scripts/",
-		Mode:     config.BucketModeOffload,
-		Retain:   3,
+		Name: "offload-rotate", Provider: "s3", Bucket: "test-bucket",
+		Prefix: "scripts/", Mode: config.BucketModeOffload, Retain: 3,
 	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"offload-rotate": mock})
 
-	backends := map[string]*objstore.MockBackend{"offload-rotate": mock}
-	o := newTestOrchestrator(t, buckets, backends)
-
-	tmpDir := t.TempDir()
-	backupFile := filepath.Join(tmpDir, "2026-01-05.tar.gz")
-	if err := os.WriteFile(backupFile, []byte("new backup"), 0644); err != nil {
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "2026-01-05.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("new backup"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	results := o.Execute(context.Background(), backupFile, nil, tmpDir)
+	results := o.Execute(context.Background(), backupFile, nil, baseDir, agentDir)
 	if !results[0].Success {
 		t.Fatalf("offload should succeed: %v", results[0].Error)
 	}
 
-	// Bucket agora tem 5 objetos, retain=3, deve ter removido os 2 mais antigos
 	keys := mock.ObjectKeys()
 	if len(keys) != 3 {
 		t.Fatalf("expected 3 objects after rotation, got %d: %v", len(keys), keys)
+	}
+}
+
+// TestPostCommit_RotationScopedToAgentBackup garante que a rotação por retain é
+// escopada ao agent/backup corrente e NÃO apaga objetos de outro agente sob o
+// mesmo prefixo (em offload isso seria perda permanente de dados).
+func TestPostCommit_RotationScopedToAgentBackup(t *testing.T) {
+	mock := objstore.NewMockBackend()
+	// Agente A já tem 3 backups; agente B tem 1 (não deve ser tocado).
+	mock.Seed(
+		"scripts/web-01/daily/2026-01-01.tar.gz",
+		"scripts/web-01/daily/2026-01-02.tar.gz",
+		"scripts/web-01/daily/2026-01-03.tar.gz",
+		"scripts/web-02/daily/2026-01-01.tar.gz",
+	)
+
+	buckets := []config.BucketConfig{{
+		Name: "offload-scope", Provider: "s3", Bucket: "test-bucket",
+		Prefix: "scripts/", Mode: config.BucketModeOffload, Retain: 2,
+	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"offload-scope": mock})
+
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "2026-01-04.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if r := o.Execute(context.Background(), backupFile, nil, baseDir, agentDir); !r[0].Success {
+		t.Fatalf("offload should succeed: %v", r[0].Error)
+	}
+
+	keys := mock.ObjectKeys()
+	// web-01: 4 → retain 2 → 2 mantidos. web-02: intacto (1).
+	hasOther := false
+	web01 := 0
+	for _, k := range keys {
+		if k == "scripts/web-02/daily/2026-01-01.tar.gz" {
+			hasOther = true
+		}
+		if filepath.Dir(k) == "scripts/web-01/daily" {
+			web01++
+		}
+	}
+	if !hasOther {
+		t.Error("rotação NÃO deveria apagar o backup de outro agente (web-02)")
+	}
+	if web01 != 2 {
+		t.Errorf("esperado 2 backups de web-01 após retain=2, got %d (%v)", web01, keys)
 	}
 }
 
@@ -247,40 +287,29 @@ func TestPostCommit_MultipleBucketsParallel(t *testing.T) {
 		{Name: "sync-main", Provider: "s3", Bucket: "b1", Prefix: "p/", Mode: config.BucketModeSync},
 		{Name: "archive-cold", Provider: "s3", Bucket: "b2", Prefix: "p/", Mode: config.BucketModeArchive, Retain: 10},
 	}
-
-	backends := map[string]*objstore.MockBackend{
-		"sync-main":    syncMock,
-		"archive-cold": archiveMock,
-	}
+	backends := map[string]*objstore.MockBackend{"sync-main": syncMock, "archive-cold": archiveMock}
 	o := newTestOrchestrator(t, buckets, backends)
 
-	tmpDir := t.TempDir()
-	backupFile := filepath.Join(tmpDir, "backup.tar.gz")
-	if err := os.WriteFile(backupFile, []byte("data"), 0644); err != nil {
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "backup.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
 	rotated := []string{"old.tar.gz"}
-	// Cria o rotated file para archive
-	os.WriteFile(filepath.Join(tmpDir, "old.tar.gz"), []byte("old"), 0644)
+	os.WriteFile(filepath.Join(agentDir, "old.tar.gz"), []byte("old"), 0o644)
 
-	results := o.Execute(context.Background(), backupFile, rotated, tmpDir)
+	results := o.Execute(context.Background(), backupFile, rotated, baseDir, agentDir)
 	if len(results) != 2 {
 		t.Fatalf("expected 2 results, got %d", len(results))
 	}
-
 	for _, r := range results {
 		if !r.Success {
 			t.Errorf("bucket %q failed: %v", r.BucketName, r.Error)
 		}
 	}
-
-	// sync: 1 upload + 0 deletes (old.tar.gz pode não estar no bucket)
 	if len(syncMock.UploadCalls) != 1 {
 		t.Errorf("sync: expected 1 upload, got %d", len(syncMock.UploadCalls))
 	}
-
-	// archive: 1 upload (rotated file)
 	if len(archiveMock.UploadCalls) != 1 {
 		t.Errorf("archive: expected 1 upload, got %d", len(archiveMock.UploadCalls))
 	}
@@ -288,7 +317,7 @@ func TestPostCommit_MultipleBucketsParallel(t *testing.T) {
 
 func TestPostCommit_Nil(t *testing.T) {
 	var o *PostCommitOrchestrator
-	results := o.Execute(context.Background(), "/fake/path", nil, "/fake")
+	results := o.Execute(context.Background(), "/fake/path", nil, "/fake", "/fake")
 	if results != nil {
 		t.Errorf("nil orchestrator should return nil results, got %v", results)
 	}
@@ -309,48 +338,34 @@ func TestPostCommit_NoBuckets(t *testing.T) {
 
 func TestPostCommit_SyncMode_SpaceEfficient(t *testing.T) {
 	mock := objstore.NewMockBackend()
-	// Simula backups antigos já no bucket
-	mock.Seed("scripts/old-backup-1.tar.gz", "scripts/old-backup-2.tar.gz")
+	mock.Seed("scripts/web-01/daily/old-backup-1.tar.gz", "scripts/web-01/daily/old-backup-2.tar.gz")
 
 	buckets := []config.BucketConfig{{
-		Name:         "s3-space",
-		Provider:     "s3",
-		Bucket:       "test-bucket",
-		Prefix:       "scripts/",
-		Mode:         config.BucketModeSync,
-		SyncStrategy: config.SyncStrategySpaceEfficient,
+		Name: "s3-space", Provider: "s3", Bucket: "test-bucket",
+		Prefix: "scripts/", Mode: config.BucketModeSync, SyncStrategy: config.SyncStrategySpaceEfficient,
 	}}
+	o := newTestOrchestrator(t, buckets, map[string]*objstore.MockBackend{"s3-space": mock})
 
-	backends := map[string]*objstore.MockBackend{"s3-space": mock}
-	o := newTestOrchestrator(t, buckets, backends)
-
-	// Cria arquivo local de backup para upload
-	tmpDir := t.TempDir()
-	backupFile := filepath.Join(tmpDir, "2026-01-01T00-00-00-000.tar.gz")
-	if err := os.WriteFile(backupFile, []byte("backup data"), 0644); err != nil {
+	baseDir, agentDir := setupAgentBackup(t, "web-01", "daily")
+	backupFile := filepath.Join(agentDir, "2026-01-01T00-00-00-000.tar.gz")
+	if err := os.WriteFile(backupFile, []byte("backup data"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Simula que o Rotate removeu "old-backup-2.tar.gz"
 	rotated := []string{"old-backup-2.tar.gz"}
-
-	results := o.Execute(context.Background(), backupFile, rotated, tmpDir)
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
-	}
-	if !results[0].Success {
-		t.Fatalf("sync should succeed, got error: %v", results[0].Error)
+	results := o.Execute(context.Background(), backupFile, rotated, baseDir, agentDir)
+	if len(results) != 1 || !results[0].Success {
+		t.Fatalf("sync should succeed: %+v", results)
 	}
 
-	// Deve ter feito delete ANTES do upload (space_efficient)
-	if len(mock.DeleteCalls) != 1 || mock.DeleteCalls[0] != "scripts/old-backup-2.tar.gz" {
-		t.Errorf("expected delete of rotated backup, got %v", mock.DeleteCalls)
+	wantDelete := "scripts/web-01/daily/old-backup-2.tar.gz"
+	if len(mock.DeleteCalls) != 1 || mock.DeleteCalls[0] != wantDelete {
+		t.Errorf("expected delete of %q, got %v", wantDelete, mock.DeleteCalls)
 	}
-	if len(mock.UploadCalls) != 1 || mock.UploadCalls[0] != "scripts/2026-01-01T00-00-00-000.tar.gz" {
-		t.Errorf("expected upload of new backup, got %v", mock.UploadCalls)
+	wantUpload := "scripts/web-01/daily/2026-01-01T00-00-00-000.tar.gz"
+	if len(mock.UploadCalls) != 1 || mock.UploadCalls[0] != wantUpload {
+		t.Errorf("expected upload of %q, got %v", wantUpload, mock.UploadCalls)
 	}
-
-	// Arquivo local deve continuar existindo
 	if _, err := os.Stat(backupFile); err != nil {
 		t.Errorf("local file should still exist: %v", err)
 	}
@@ -362,54 +377,16 @@ func TestShouldAsyncUpload(t *testing.T) {
 		buckets  []config.BucketConfig
 		expected bool
 	}{
-		{
-			name:     "no buckets",
-			buckets:  nil,
-			expected: false,
-		},
-		{
-			name: "only archive buckets",
-			buckets: []config.BucketConfig{
-				{Mode: config.BucketModeArchive, AsyncUpload: true},
-			},
-			expected: false,
-		},
-		{
-			name: "sync with async_upload true",
-			buckets: []config.BucketConfig{
-				{Mode: config.BucketModeSync, AsyncUpload: true},
-			},
-			expected: true,
-		},
-		{
-			name: "sync without async_upload",
-			buckets: []config.BucketConfig{
-				{Mode: config.BucketModeSync, AsyncUpload: false},
-			},
-			expected: false,
-		},
-		{
-			name: "mixed sync async and sync non-async",
-			buckets: []config.BucketConfig{
-				{Mode: config.BucketModeSync, AsyncUpload: true},
-				{Mode: config.BucketModeSync, AsyncUpload: false},
-			},
-			expected: false,
-		},
-		{
-			name: "sync async + archive async",
-			buckets: []config.BucketConfig{
-				{Mode: config.BucketModeSync, AsyncUpload: true},
-				{Mode: config.BucketModeArchive, AsyncUpload: true},
-			},
-			expected: true,
-		},
+		{name: "no buckets", buckets: nil, expected: false},
+		{name: "only archive buckets", buckets: []config.BucketConfig{{Mode: config.BucketModeArchive, AsyncUpload: true}}, expected: false},
+		{name: "sync with async_upload true", buckets: []config.BucketConfig{{Mode: config.BucketModeSync, AsyncUpload: true}}, expected: true},
+		{name: "sync without async_upload", buckets: []config.BucketConfig{{Mode: config.BucketModeSync, AsyncUpload: false}}, expected: false},
+		{name: "mixed sync async and sync non-async", buckets: []config.BucketConfig{{Mode: config.BucketModeSync, AsyncUpload: true}, {Mode: config.BucketModeSync, AsyncUpload: false}}, expected: false},
+		{name: "sync async + archive async", buckets: []config.BucketConfig{{Mode: config.BucketModeSync, AsyncUpload: true}, {Mode: config.BucketModeArchive, AsyncUpload: true}}, expected: true},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := shouldAsyncUpload(tt.buckets)
-			if got != tt.expected {
+			if got := shouldAsyncUpload(tt.buckets); got != tt.expected {
 				t.Errorf("shouldAsyncUpload() = %v, want %v", got, tt.expected)
 			}
 		})

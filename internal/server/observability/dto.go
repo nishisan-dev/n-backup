@@ -39,7 +39,7 @@ type SessionSummary struct {
 	DiskWriteBytes int64  `json:"disk_write_bytes"`
 	ActiveStreams  int    `json:"active_streams"`
 	MaxStreams     int    `json:"max_streams,omitempty"`
-	Status         string `json:"status"` // running | idle | degraded
+	Status         string `json:"status"`          // running | idle | degraded
 	Phase          string `json:"phase,omitempty"` // receiving | assembling | verifying | uploading | done | failed
 
 	// Campos de progresso vindos do agent (via ControlProgress).
@@ -91,7 +91,7 @@ type PostCommitProgressDTO struct {
 // SessionDetail é retornado por GET /api/v1/sessions/{id}.
 type SessionDetail struct {
 	SessionSummary
-	Streams            []StreamDetail        `json:"streams,omitempty"`
+	Streams            []StreamDetail         `json:"streams,omitempty"`
 	IntegrityProgress  *IntegrityProgressDTO  `json:"integrity_progress,omitempty"`
 	PostCommitProgress *PostCommitProgressDTO `json:"post_commit_progress,omitempty"`
 }
